@@ -49,10 +49,12 @@ class Said:
 
 
 def click(compositor, x, y):
-    now = int(time.monotonic() * 1000)
+    # A Wayland timestamp is 32 bits of milliseconds, and wraps after
+    # 49.7 days of uptime. Lillecarl/pyterm#1090.
+    now = int(time.monotonic() * 1000) & 0xFFFFFFFF
     compositor.pointer_motion(1, x, y, now)
     compositor.pointer_button(BTN_LEFT, True, now)
-    compositor.pointer_button(BTN_LEFT, False, now + 1)
+    compositor.pointer_button(BTN_LEFT, False, (now + 1) & 0xFFFFFFFF)
 
 
 def with_a_menu(compositor) -> Said:
