@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from typing import Final
 
@@ -29,6 +29,7 @@ from wsproto.events import (
     CloseConnection,
     Event,
     Ping,
+    Pong,
     RejectConnection,
     Request,
 )
@@ -41,7 +42,7 @@ PATH: Final = "/pywire.Mux/Socket"
 SUBPROTOCOL: Final = "pywire.mux"
 
 HANDSHAKE_WAIT: Final = 10.0
-"""How long a server waits for a connection to finish its handshake."""
+"""How long either side waits for the handshake to finish. A session does not bound a redial, so the dialer must."""
 
 CLOSE_WAIT: Final = 1.0
 """How long a close waits to send its close frame before it drops the link."""
@@ -89,6 +90,9 @@ class WebSocket(anyio.abc.ByteStream):
                     self._pending = bytes(data)
                 case Ping() as ping:
                     await self._send(ping.response())
+                case Pong():
+                    # RFC 6455 allows a pong that answers nothing, as a one-way heartbeat.
+                    pass
                 case CloseConnection() as close:
                     if self._ws.state is ConnectionState.REMOTE_CLOSING:
                         with contextlib.suppress(*LINK_ERRORS):
@@ -100,7 +104,7 @@ class WebSocket(anyio.abc.ByteStream):
         return data
 
     async def send_eof(self) -> None:
-        """A close frame: the peer may still send until it answers with its own."""
+        """Send a close frame. This side still receives until the peer's close frame comes back."""
         await self._send(CloseConnection(code=NORMAL_CLOSURE))
 
     async def aclose(self) -> None:
@@ -119,8 +123,28 @@ async def _handshake_step(link: anyio.abc.ByteStream, ws: WSConnection) -> colle
     return collections.deque(ws.events())
 
 
+async def _closed_unless(handshake: Awaitable[WebSocket], link: anyio.abc.ByteStream) -> WebSocket:
+    """The open WebSocket, which owns *link* from here; or *link* closed, if the handshake fails or runs out of time."""
+    try:
+        with anyio.fail_after(HANDSHAKE_WAIT):
+            return await handshake
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await link.aclose()
+        raise
+
+
 async def connecting(link: anyio.abc.ByteStream, host: str) -> WebSocket:
     """Open a WebSocket to `PATH` on *link*. *host* goes in the request's Host header."""
+    return await _closed_unless(_client_handshake(link, host), link)
+
+
+async def accepting(link: anyio.abc.ByteStream) -> WebSocket:
+    """Take a WebSocket handshake on *link*; refuse one for another path or subprotocol."""
+    return await _closed_unless(_server_handshake(link), link)
+
+
+async def _client_handshake(link: anyio.abc.ByteStream, host: str) -> WebSocket:
     ws = WSConnection(ConnectionType.CLIENT)
     await link.send(ws.send(Request(host=host, target=PATH, subprotocols=[SUBPROTOCOL])))
     try:
@@ -139,8 +163,7 @@ async def connecting(link: anyio.abc.ByteStream, host: str) -> WebSocket:
         raise anyio.BrokenResourceError("the server broke the WebSocket handshake") from exc
 
 
-async def accepting(link: anyio.abc.ByteStream) -> WebSocket:
-    """Take a WebSocket handshake on *link*; refuse one for another path or subprotocol."""
+async def _server_handshake(link: anyio.abc.ByteStream) -> WebSocket:
     ws = WSConnection(ConnectionType.SERVER)
     try:
         while True:
@@ -173,10 +196,8 @@ class WebSocketServer(MessageServer):
 
     async def _serve_link(self, link: anyio.abc.ByteStream) -> None:
         try:
-            with anyio.fail_after(HANDSHAKE_WAIT):
-                socket = await accepting(link)
-        except (*LINK_ERRORS, TimeoutError):
+            socket = await accepting(link)
+        except LINK_ERRORS:
             self.refused += 1
-            await link.aclose()
             return
         await self._offer(socket)
