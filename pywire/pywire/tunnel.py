@@ -10,7 +10,7 @@ it from going idle.
 nginx still needs `client_max_body_size 0`, which is 1 MiB per call by
 default. Its read, send and body timeouts reset a call quiet for 60 s by
 default, well over the session's 5 s heartbeat; a heartbeat over them costs
-a redial each time (`test_the_heartbeat_keeps_a_tunnel_through_nginx_open`).
+a redial each time (`test_the_heartbeat_keeps_a_carrier_through_nginx_open`).
 """
 
 from __future__ import annotations
@@ -102,6 +102,8 @@ class MessageServer:
                 with anyio.CancelScope(shield=True):
                     await listener.aclose()
                     server._arrivals_send.close()
+                    async for unclaimed in server._arrivals_receive:
+                        await unclaimed.aclose()
 
     async def accept(self) -> AbstractAsyncContextManager[Mux]:
         """The next carrier that arrived, whose block closes it."""
