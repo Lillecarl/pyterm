@@ -66,6 +66,8 @@ class Settings:
     """Seconds a closing carrier waits for its queued bytes to leave."""
     handshake_timeout: float = 10.0
     """Seconds a dialer waits for the carrier to open."""
+    connections: int = 1024
+    """Carriers a server holds at once, open or opening. It drops the first datagram of any more."""
     keepalive: float = 15.0
     """Seconds of silence after which this side pings. QUIC closes a connection quiet for its `idle_timeout`."""
 
@@ -492,6 +494,8 @@ class Connection:
         self._accept_send.close()
         for cid in list(self._cids):
             self._unroute(cid)
+        if self._server is not None:
+            self._server._connections.discard(self)
         self._opened.set()
         self._outgoing.fire()
         self._flushed.fire()
@@ -569,6 +573,9 @@ class Server[C: Connection]:
         self.settings = settings
         self.refused = 0
         """Carriers refused for want of room."""
+        self.dropped = 0
+        """First datagrams dropped at the connection limit. A client sends its first again, and each one counts."""
+        self._connections: set[Connection] = set()
         self._socket = socket
         self._configuration = self.connection.configured(configuration, settings, is_client=False)
         self._tasks = tasks
@@ -594,7 +601,7 @@ class Server[C: Connection]:
             finally:
                 with anyio.CancelScope(shield=True):
                     server._arrivals_send.close()
-                    for connection in set(server._routes.values()):
+                    for connection in set(server._connections):
                         await connection.abort()
                     tasks.cancel_scope.cancel()
                     await socket.aclose()
@@ -637,11 +644,15 @@ class Server[C: Connection]:
                 or header.version not in self._configuration.supported_versions
             ):
                 return
+            if len(self._connections) >= self.settings.connections:
+                self.dropped += 1
+                return
             quic = QuicConnection(
                 configuration=self._configuration,
                 original_destination_connection_id=header.destination_cid,
             )
             connection = self.connection(quic, self._send, self.settings, self)
+            self._connections.add(connection)
             connection._route(header.destination_cid)
             connection._route(quic.host_cid)
             self._tasks.start_soon(connection._write)

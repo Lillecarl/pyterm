@@ -222,6 +222,23 @@ async def test_a_full_server_answers_503() -> None:
             assert server.refused == 1
 
 
+async def test_a_server_at_its_connection_limit_drops_new_ones() -> None:
+    with anyio.fail_after(5):
+        async with a_webtransport_server(Settings(connections=1)) as (server, port):
+            async with webtransport.dialing("127.0.0.1", port, quic_client()) as one, await server.accept():
+                with pytest.raises(TimeoutError):
+                    async with webtransport.dialing("127.0.0.1", port, quic_client(), Settings(handshake_timeout=0.5)):
+                        pass
+                assert server.dropped >= 1
+                assert one.failure is None
+            async with (
+                webtransport.dialing("127.0.0.1", port, quic_client()) as dialer,
+                await server.accept() as listener,
+            ):
+                await still_works(dialer, listener)
+            assert len(server._connections) <= 1
+
+
 async def test_a_dial_to_nothing_fails() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserved:
         reserved.bind(("127.0.0.1", 0))
