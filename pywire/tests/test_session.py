@@ -5,76 +5,49 @@ from __future__ import annotations
 import random
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import anyio
-import anyio.abc
 import pytest
-from conftest import a_pair
+from conftest import CARRIERS, Sever
 
 from pywire.carrier import Carrier
-from pywire.inproc import Faults, pipe
-from pywire.mux import Mux, Side
 from pywire.session import Channel, Session, SessionLost, SessionServer, Settings
+from pywire.signal import Signal
 
 
-@dataclass
-class Network:
-    """Every link a dialer made, newest last, so a test can cut the live one."""
+@dataclass(frozen=True, slots=True)
+class Sessions:
+    dialer: Session
+    listener: Session
+    server: SessionServer
+    severs: dict[str, list[Sever]]
+    """By side, every carrier's way to sever that side, newest last."""
 
-    links: list[Faults] = field(default_factory=list)
-    linked: anyio.Event = field(default_factory=anyio.Event)
-
-    def cut(self) -> None:
-        self.links[-1].cut()
+    async def cut(self, side: str = "dialer") -> None:
+        await self.severs[side][-1]()
 
 
 @asynccontextmanager
-async def a_session_pair(
-    settings: Settings | None = None, server: SessionServer | None = None
-) -> AsyncIterator[tuple[Session, Session, Network, SessionServer]]:
-    network = Network()
-    server = server or SessionServer(settings)
-    async with anyio.create_task_group() as tasks:
+async def a_session_over(carrier: str, settings: Settings | None = None) -> AsyncIterator[Sessions]:
+    """A session over one kind of carrier, which the dialer dials anew after each loss."""
+    server = SessionServer(settings)
+    severs: dict[str, list[Sever]] = {"dialer": [], "listener": []}
 
-        async def far_side(link: anyio.abc.ByteStream) -> None:
-            async with Mux.over(link, Side.LISTENER) as mux:
-                await server.serve(mux)
+    async def serve(listener: Carrier, sever: Sever) -> None:
+        severs["listener"].append(sever)
+        await server.serve(listener)
+
+    async with CARRIERS[carrier](serve) as dial:
 
         @asynccontextmanager
-        async def redial() -> AsyncIterator[Mux]:
-            near, far, faults = pipe()
-            network.links.append(faults)
-            tasks.start_soon(far_side, far)
-            async with Mux.over(near, Side.DIALER) as mux:
-                yield mux
+        async def redial() -> AsyncIterator[Carrier]:
+            async with dial() as dialed:
+                severs["dialer"].append(dialed.sever)
+                yield dialed.carrier
 
         async with Session.dialing(redial, settings) as dialer:
-            listener = await server.accept()
-            yield dialer, listener, network, server
-        tasks.cancel_scope.cancel()
-
-
-@asynccontextmanager
-async def a_session_over(carrier: str, settings: Settings | None = None) -> AsyncIterator[tuple[Session, Session]]:
-    """A session over one carrier from the contract's list; a lost carrier is not dialed again."""
-    server = SessionServer(settings)
-    async with a_pair(carrier) as pair, anyio.create_task_group() as tasks:
-        tasks.start_soon(server.serve, pair.listener)
-        dialed = False
-
-        @asynccontextmanager
-        async def once() -> AsyncIterator[Carrier]:
-            nonlocal dialed
-            if dialed:
-                raise ConnectionError("this carrier cannot be dialed again")
-            dialed = True
-            yield pair.dialer
-
-        async with Session.dialing(once, settings) as dialer:
-            listener = await server.accept()
-            yield dialer, listener
-        tasks.cancel_scope.cancel()
+            yield Sessions(dialer, await server.accept(), server, severs)
 
 
 async def numbered(channel: Channel, count: int) -> None:
@@ -98,7 +71,8 @@ def expected(count: int) -> list[bytes]:
 
 async def test_a_channel_carries_messages_both_ways_and_ends(carrier: str) -> None:
     with anyio.fail_after(10):
-        async with a_session_over(carrier) as (dialer, listener):
+        async with a_session_over(carrier) as sessions:
+            dialer, listener = sessions.dialer, sessions.listener
             near = await dialer.open("jobs")
             await near.send(b"hello")
             far = await listener.accept()
@@ -120,7 +94,8 @@ async def test_every_message_arrives_once_and_in_order_across_cuts(seed: int) ->
     chooser = random.Random(seed)
     count, channels, cuts = 300, 3, 6
     with anyio.fail_after(20):
-        async with a_session_pair() as (dialer, listener, network, _):
+        async with a_session_over("mux-inproc") as sessions:
+            dialer, listener = sessions.dialer, sessions.listener
             results: dict[str, list[bytes]] = {}
 
             async def reader(channel: Channel) -> None:
@@ -141,7 +116,7 @@ async def test_every_message_arrives_once_and_in_order_across_cuts(seed: int) ->
                 async def cutter() -> None:
                     for _ in range(cuts):
                         await anyio.sleep(chooser.uniform(0.001, 0.02))
-                        network.cut()
+                        await sessions.cut()
 
                 tasks.start_soon(cutter)
             assert len(results) == channels
@@ -152,10 +127,70 @@ async def test_every_message_arrives_once_and_in_order_across_cuts(seed: int) ->
             await listener.wait_idle()
 
 
+@pytest.mark.parametrize("side", ["dialer", "listener"])
+async def test_a_session_resumes_over_a_fresh_carrier_of_every_kind(carrier: str, side: str) -> None:
+    """Each cut comes mid-stream, with messages in flight both ways, and a carrier dialed anew carries the rest."""
+    per, cuts = 50, 3
+    phases = [anyio.Event() for _ in range(cuts + 1)]
+    delivered, progress = 0, Signal()
+    results: dict[str, list[bytes]] = {}
+
+    async def send(channel: Channel) -> None:
+        number = 0
+        for phase in phases:
+            await phase.wait()
+            for _ in range(per):
+                await channel.send(b"%d" % (number,))
+                number += 1
+        await channel.aclose()
+
+    async def read(name: str, channel: Channel) -> None:
+        nonlocal delivered
+        got = results[name] = []
+        while True:
+            try:
+                got.append(await channel.receive())
+            except anyio.EndOfStream:
+                return
+            delivered += 1
+            progress.fire()
+
+    async def until_delivered(count: int) -> None:
+        while delivered < count:
+            await progress.wait()
+
+    with anyio.fail_after(30):
+        async with a_session_over(carrier) as sessions:
+            dialer, listener = sessions.dialer, sessions.listener
+            async with anyio.create_task_group() as tasks:
+                near_a = await dialer.open("a")
+                await dialer.wait_for_carrier()
+                near_b = await listener.open("b")
+                far_a, far_b = await listener.accept(), await dialer.accept()
+                for name, channel in (
+                    ("a dialer", near_a),
+                    ("a listener", far_a),
+                    ("b listener", near_b),
+                    ("b dialer", far_b),
+                ):
+                    tasks.start_soon(send, channel)
+                    tasks.start_soon(read, name, channel)
+                for cut in range(cuts):
+                    phases[cut].set()
+                    await dialer.wait_for_carrier(cut + 1)
+                    await until_delivered(4 * per * cut + 2 * per)
+                    await sessions.cut(side)
+                phases[cuts].set()
+            for name, got in results.items():
+                assert got == expected(per * (cuts + 1)), name
+            assert dialer.carriers == cuts + 1
+
+
 async def test_an_unread_channel_holds_at_most_its_outbox(carrier: str) -> None:
     settings = Settings(outbox=4096)
     with anyio.fail_after(10):
-        async with a_session_over(carrier, settings) as (dialer, listener):
+        async with a_session_over(carrier, settings) as sessions:
+            dialer, listener = sessions.dialer, sessions.listener
             near = await dialer.open("flood")
             sent = 0
             with anyio.move_on_after(0.3):
@@ -170,7 +205,8 @@ async def test_an_unread_channel_holds_at_most_its_outbox(carrier: str) -> None:
 async def test_a_stalled_channel_leaves_its_neighbours_and_their_acks_alone(carrier: str) -> None:
     settings = Settings(outbox=4096)
     with anyio.fail_after(10):
-        async with a_session_over(carrier, settings) as (dialer, listener):
+        async with a_session_over(carrier, settings) as sessions:
+            dialer, listener = sessions.dialer, sessions.listener
             stuck = await dialer.open("stuck")
             with anyio.move_on_after(0.1):
                 while True:
@@ -186,13 +222,14 @@ async def test_a_stalled_channel_leaves_its_neighbours_and_their_acks_alone(carr
 async def test_a_long_healthy_carrier_does_not_count_against_the_linger() -> None:
     settings = Settings(linger=0.2)
     with anyio.fail_after(5):
-        async with a_session_pair(settings) as (dialer, listener, network, _):
+        async with a_session_over("mux-inproc", settings) as sessions:
+            dialer, listener = sessions.dialer, sessions.listener
             near = await dialer.open("c")
             await near.send(b"before")
             far = await listener.accept()
             assert await far.receive() == b"before"
             await anyio.sleep(0.5)
-            network.cut()
+            await sessions.cut()
             await near.send(b"after")
             assert await far.receive() == b"after"
 
@@ -202,7 +239,8 @@ async def test_cancelled_receives_lose_nothing(carrier: str) -> None:
     chooser = random.Random(1)
     messages = [bytes([number]) * chooser.randrange(1, 400_000) for number in range(30)]
     with anyio.fail_after(20):
-        async with a_session_over(carrier) as (dialer, listener):
+        async with a_session_over(carrier) as sessions:
+            dialer, listener = sessions.dialer, sessions.listener
             near = await dialer.open("c")
             far = await listener.accept()
             got: list[bytes] = []
@@ -230,7 +268,8 @@ async def test_a_cancelled_send_sends_all_of_its_message_or_none(carrier: str) -
     """Sends cut short while the peer reads nothing and the outbox holds more than a mux window."""
     settings = Settings(outbox=1 << 20)
     with anyio.fail_after(10):
-        async with a_session_over(carrier, settings) as (dialer, listener):
+        async with a_session_over(carrier, settings) as sessions:
+            dialer, listener = sessions.dialer, sessions.listener
             near = await dialer.open("c")
             sent: list[bytes] = []
             for number in range(40):
@@ -247,12 +286,12 @@ async def test_a_cancelled_send_sends_all_of_its_message_or_none(carrier: str) -
 
 async def test_a_listener_that_forgot_the_session_ends_it() -> None:
     with anyio.fail_after(5):
-        async with a_session_pair() as (dialer, _, network, server):
-            channel = await dialer.open("c")
+        async with a_session_over("mux-inproc") as sessions:
+            channel = await sessions.dialer.open("c")
             await channel.send(b"x")
-            await dialer.wait_for_carrier()
-            server.sessions.clear()
-            network.cut()
+            await sessions.dialer.wait_for_carrier()
+            sessions.server.sessions.clear()
+            await sessions.cut()
             with pytest.raises(SessionLost, match="forgot"):
                 while True:
                     await channel.receive()

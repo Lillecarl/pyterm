@@ -326,8 +326,9 @@ class Session:
             self._check()
             await self._changed.wait()
 
-    async def wait_for_carrier(self) -> None:
-        while self._carrier is None:
+    async def wait_for_carrier(self, number: int = 1) -> None:
+        """Until the session runs over a carrier, the *number*-th or a later one."""
+        while self._carrier is None or self.carriers < number:
             self._check()
             await self._changed.wait()
 
