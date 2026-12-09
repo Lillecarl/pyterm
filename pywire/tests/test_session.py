@@ -291,17 +291,35 @@ async def test_channels_done_on_a_steady_carrier_leave_nothing_behind() -> None:
             assert sessions.dialer.carriers == 1
 
 
-async def test_a_session_whose_dialer_stays_away_expires() -> None:
-    settings = Settings(linger=0.3)
+async def test_a_session_whose_dialer_vanishes_expires() -> None:
+    """The dialer's `Bye` never arrives: the listener notices the silence, then waits out the linger."""
+    settings = Settings(linger=0.3, heartbeat=0.05, heartbeat_timeout=0.2)
+    links: list[Faults] = []
     with anyio.fail_after(5):
         async with SessionServer.running(settings) as server, anyio.create_task_group() as tasks:
-            async with Session.dialing(inproc_redial(server, tasks, []), settings) as dialer:
+            async with Session.dialing(inproc_redial(server, tasks, links), settings) as dialer:
                 near = await dialer.open("c")
                 await near.send(b"x")
                 far = await (await server.accept()).accept()
                 assert await far.receive() == b"x"
+                links[-1].stall()
             with pytest.raises(SessionLost, match="stayed away"):
                 await far.receive()
+            assert not server.sessions
+            tasks.cancel_scope.cancel()
+
+
+async def test_a_dialer_that_closes_ends_the_session_at_once() -> None:
+    with anyio.fail_after(2):
+        async with SessionServer.running() as server, anyio.create_task_group() as tasks:
+            async with Session.dialing(inproc_redial(server, tasks, [])) as dialer:
+                near = await dialer.open("c")
+                await near.send(b"x")
+                far = await (await server.accept()).accept()
+                assert await far.receive() == b"x"
+            with pytest.raises(SessionLost, match="closed"):
+                await far.receive()
+            await anyio.wait_all_tasks_blocked()
             assert not server.sessions
             tasks.cancel_scope.cancel()
 

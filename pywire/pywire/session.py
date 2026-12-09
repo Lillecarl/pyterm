@@ -62,6 +62,10 @@ class Ping(msgspec.Struct, frozen=True, tag="ping"):
     """Sent on a control lane that had nothing else to carry for a heartbeat."""
 
 
+class Bye(msgspec.Struct, frozen=True, tag="bye"):
+    """The dialer closed the session: the listener need not wait for it to come back."""
+
+
 class Attach(msgspec.Struct, frozen=True, tag="attach"):
     channel: str
     label: str
@@ -76,7 +80,7 @@ class End(msgspec.Struct, frozen=True, tag="end"):
     number: int
 
 
-type ControlMessage = Hello | Ack | Forgot | Ping
+type ControlMessage = Hello | Ack | Forgot | Ping | Bye
 type LaneMessage = Attach | Data | End
 
 _encode = msgspec.msgpack.Encoder().encode
@@ -85,6 +89,9 @@ _lane = msgspec.msgpack.Decoder(LaneMessage)
 
 ENVELOPE = 64
 """Bytes a `Data` message may add around its payload: tag, number and lengths."""
+
+BYE_TIMEOUT = 1.0
+"""Seconds a closing dialer gives its `Bye` to reach the carrier."""
 
 CARRIER_ERRORS = (
     anyio.BrokenResourceError,
@@ -294,6 +301,8 @@ class Session:
         self._forgot: list[str] = []
         """Channels forgotten here since the last control write."""
         self._acks_due = Signal()
+        self._closing = False
+        """Set by `_say_bye`: the control writer sends `Bye`, and the dialer redials no more."""
         self._carrier: Carrier | None = None
         self._run_scope: anyio.CancelScope | None = None
         self._run_tasks: anyio.abc.TaskGroup | None = None
@@ -320,6 +329,8 @@ class Session:
             try:
                 yield session
             finally:
+                with anyio.CancelScope(shield=True), anyio.move_on_after(BYE_TIMEOUT):
+                    await session._say_bye()
                 session._fail(SessionLost("the session closed"))
                 tasks.cancel_scope.cancel()
 
@@ -355,6 +366,18 @@ class Session:
         while self._carrier is None or self.carriers < number:
             self._check()
             await self._changed.wait()
+
+    async def _say_bye(self) -> None:
+        """Send `Bye`, and wait for the listener to end the run in answer.
+
+        A sent `Bye` may still sit in a carrier's buffers, and a carrier closed by
+        cancellation drops them. The listener's close is the proof it arrived.
+        """
+        self._closing = True
+        if self._carrier is None:
+            return
+        self._acks_due.fire()
+        await self._run_done.wait()
 
     async def _wait_for_return(self) -> None:
         """Until a run is on, or the session failed."""
@@ -408,7 +431,7 @@ class Session:
     async def _dial(self, redial: Callable[[], AbstractAsyncContextManager[Carrier]]) -> None:
         delay = self.settings.redial_delay
         alone_since = anyio.current_time()
-        while self._failure is None:
+        while self._failure is None and not self._closing:
             try:
                 async with redial() as carrier:
                     control = await carrier.open(CONTROL)
@@ -488,6 +511,9 @@ class Session:
                 message = _control.decode(await read_message(reader, self.settings.message_limit))
                 if isinstance(message, Ping):
                     continue
+                if isinstance(message, Bye):
+                    self._fail(SessionLost("the dialer closed the session"))
+                    continue
                 if isinstance(message, Forgot):
                     self._finished.discard(message.channel)
                     self._changed.fire()
@@ -508,8 +534,11 @@ class Session:
         self._acks.update(self._wanted())
         while True:
             with anyio.move_on_after(self.settings.heartbeat):
-                while not self._acks and not self._forgot:
+                while not self._acks and not self._forgot and not self._closing:
                     await self._acks_due.wait()
+            if self._closing:
+                await control.send(frame(_encode(Bye())))
+                await anyio.sleep_forever()
             acks, self._acks = self._acks, {}
             forgot, self._forgot = self._forgot, []
             messages = [Ack(key, wanted) for key, wanted in acks.items()] + [Forgot(key) for key in forgot] or [Ping()]
@@ -605,7 +634,7 @@ class SessionServer:
             if not isinstance(hello, Hello) or control.label != CONTROL:
                 raise FramingError("a carrier began with %r" % (hello,))
             session = self.sessions.get(hello.session)
-            if session is None:
+            if session is None or session.failure is not None:
                 session = self.sessions[hello.session] = Session(hello.session, dialer=False, settings=self.settings)
                 await self._accept_send.send(session)
             try:
@@ -614,10 +643,10 @@ class SessionServer:
                 self._tasks.start_soon(self._expire, session)
 
     async def _expire(self, session: Session) -> None:
-        """Lose *session* if no carrier brings its dialer back within the linger."""
-        with anyio.move_on_after(self.settings.linger):
+        """Forget *session* once it failed; fail it if no carrier brings its dialer back within the linger."""
+        with anyio.move_on_after(self.settings.linger) as waited:
             await session._wait_for_return()
-            return
-        session._fail(SessionLost("the dialer stayed away for %g seconds" % (self.settings.linger,)))
-        if self.sessions.get(session.ident) is session:
+        if waited.cancelled_caught:
+            session._fail(SessionLost("the dialer stayed away for %g seconds" % (self.settings.linger,)))
+        if session.failure is not None and self.sessions.get(session.ident) is session:
             del self.sessions[session.ident]
