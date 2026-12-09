@@ -218,11 +218,15 @@ class Mux:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(mux._read)
             tasks.start_soon(mux._write)
+            abandoned = True
             try:
                 yield mux
+                abandoned = False
             finally:
                 with anyio.CancelScope(shield=True):
-                    if mux._failure is None:
+                    # A block left by cancellation or an error has its writer cancelled already:
+                    # a drain would only wait out the linger.
+                    if mux._failure is None and not abandoned:
                         with anyio.move_on_after(mux.settings.linger):
                             await mux._drain()
                         with contextlib.suppress(h2.exceptions.ProtocolError):
