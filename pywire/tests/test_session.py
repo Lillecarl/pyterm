@@ -159,6 +159,68 @@ async def test_a_stalled_channel_leaves_its_neighbours_and_their_acks_alone() ->
                 assert await read_all(far) == expected(500)
 
 
+async def test_a_long_healthy_carrier_does_not_count_against_the_linger() -> None:
+    settings = Settings(linger=0.2)
+    with anyio.fail_after(5):
+        async with a_session_pair(settings) as (dialer, listener, network, _):
+            near = await dialer.open("c")
+            await near.send(b"before")
+            far = await listener.accept()
+            assert await far.receive() == b"before"
+            await anyio.sleep(0.5)
+            network.cut()
+            await near.send(b"after")
+            assert await far.receive() == b"after"
+
+
+async def test_cancelled_receives_lose_nothing() -> None:
+    """Receives cut short at random, while messages larger than a mux window cross."""
+    chooser = random.Random(1)
+    messages = [bytes([number]) * chooser.randrange(1, 400_000) for number in range(30)]
+    with anyio.fail_after(10):
+        async with a_session_pair() as (dialer, listener, _, _):
+            near = await dialer.open("c")
+            far = await listener.accept()
+            got: list[bytes] = []
+            cancelled = 0
+            async with anyio.create_task_group() as tasks:
+
+                async def send() -> None:
+                    for message in messages:
+                        await near.send(message)
+                    await near.aclose()
+
+                tasks.start_soon(send)
+                while True:
+                    with anyio.move_on_after(chooser.uniform(0, 0.002)) as scope:
+                        try:
+                            got.append(await far.receive())
+                        except anyio.EndOfStream:
+                            break
+                    cancelled += scope.cancelled_caught
+            assert got == messages
+            assert cancelled > 0
+
+
+async def test_a_cancelled_send_sends_all_of_its_message_or_none() -> None:
+    """Sends cut short while the peer reads nothing and the outbox holds more than a mux window."""
+    settings = Settings(outbox=1 << 20)
+    with anyio.fail_after(10):
+        async with a_session_pair(settings) as (dialer, listener, _, _):
+            near = await dialer.open("c")
+            sent: list[bytes] = []
+            for number in range(40):
+                message = bytes([number]) * 65536
+                with anyio.move_on_after(0.01) as scope:
+                    await near.send(message)
+                if not scope.cancelled_caught:
+                    sent.append(message)
+            assert 0 < len(sent) < 40
+            far = await listener.accept()
+            got = [await far.receive() for _ in sent]
+            assert got == sent
+
+
 async def test_a_listener_that_forgot_the_session_ends_it() -> None:
     with anyio.fail_after(5):
         async with a_session_pair() as (dialer, _, network, server):
