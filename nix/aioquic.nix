@@ -19,6 +19,10 @@
     stream that were never sent. `send_stream_data()` buffers without
     limit, so a writer waits for the backlog to shrink (fork bookmark
     `stream-send-backlog`).
+  - `QuicConnection.is_stream_send_acknowledged()`: whether the peer
+    acknowledged a stream's data and FIN. A close waits for it, since
+    CONNECTION_CLOSE ends retransmission (fork bookmark
+    `stream-send-acknowledged`).
 
   # Type
 
@@ -44,8 +48,8 @@ rec {
         src = fetchFromGitHub {
           owner = "Lillecarl";
           repo = "aioquic";
-          rev = "0a2a7f59ac5332144080b816f54c3698f8860526";
-          hash = "sha256-ZdbdQUiykriMpLExCMirUpeMzmY4O0y9Myp03rrCjWA=";
+          rev = "8b8e9690c1838a7ebccec8481987f873980665fd";
+          hash = "sha256-CQe268pRUqKnwOmK/ghx4e/B8ZBfmiQOXfAvuw+y6UA=";
         };
       };
 }

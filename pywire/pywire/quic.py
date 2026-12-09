@@ -63,7 +63,7 @@ class Settings:
     pending_opens: int = 64
     """Lanes the peer opened that wait for `accept`, and carriers that wait at a server. More are refused."""
     linger: float = 5.0
-    """Seconds a closing carrier waits for its queued bytes to leave."""
+    """Seconds a closing carrier waits for the peer to acknowledge its queued bytes."""
     handshake_timeout: float = 10.0
     """Seconds a dialer waits for the carrier to open, and a server for a client to open one."""
     connections: int = 1024
@@ -202,7 +202,7 @@ class Connection:
         self._born = anyio.current_time()
         self._lanes: dict[int, QuicLane] = {}
         self._written: set[int] = set()
-        """Streams given data that QUIC may still hold unsent."""
+        """Streams given data or their end that the peer may not have acknowledged yet."""
         self._sending: deque[QuicLane] = deque()
         self._outgoing = Signal()
         self._idle = False
@@ -383,6 +383,7 @@ class Connection:
                 lane._changed.fire()
             if not lane._outbox and lane._eof_queued and not lane._eof_sent:
                 self._send_end(lane)
+                self._written.add(lane.ident)
                 lane._eof_sent = True
                 if lane._eof_received:
                     self._forget(lane)
@@ -422,7 +423,7 @@ class Connection:
                 continue
             self._idle = True
             self._flushed.fire()
-            self._unsent()
+            self._unacknowledged()
             if (deadline := self._deadline()) <= anyio.current_time():
                 self._expire(anyio.current_time())
                 continue
@@ -443,8 +444,12 @@ class Connection:
                 self._last_sent = now
 
     def _unsent(self) -> bool:
-        """Whether QUIC holds bytes of any lane unsent. Forgets the streams it has sent all of."""
-        self._written = {ident for ident in self._written if self._quic.get_stream_send_backlog(ident)}
+        """Whether QUIC holds bytes of any lane unsent."""
+        return any(self._quic.get_stream_send_backlog(ident) for ident in self._written)
+
+    def _unacknowledged(self) -> bool:
+        """Whether the peer has yet to acknowledge bytes of any lane. Forgets the streams it has acknowledged."""
+        self._written = {ident for ident in self._written if not self._quic.is_stream_send_acknowledged(ident)}
         return bool(self._written)
 
     async def _drain(self) -> None:
@@ -452,16 +457,23 @@ class Connection:
         while self._writing and self._failure is None and (self._sending or not self._idle or self._unsent()):
             await self._flushed.wait()
 
-    async def _finish(self, abandoned: bool) -> None:
-        """Send what is queued, unless the block was left by an error, then close the connection.
+    async def _delivered(self) -> None:
+        """Wait until the peer acknowledged every lane's bytes. Each datagram that arrives runs the writer once."""
+        await self._drain()
+        while self._writing and self._failure is None and self._unacknowledged():
+            await self._flushed.wait()
 
-        The drain waits until the bytes were sent once, not acknowledged: a
-        loss just before the close loses a lane's last bytes.
+    async def _finish(self, abandoned: bool) -> None:
+        """Deliver what is queued, unless the block was left by an error, then close the connection.
+
+        The wait is for the peer's acknowledgements, not for one send:
+        CONNECTION_CLOSE ends retransmission, so a loss just before it would
+        lose a lane's last bytes.
         """
         with anyio.CancelScope(shield=True):
             if self._failure is None and not abandoned:
                 with anyio.move_on_after(self.settings.linger):
-                    await self._drain()
+                    await self._delivered()
             if self._failure is None:
                 self._quic.close(error_code=ErrorCode.H3_NO_ERROR)
                 with contextlib.suppress(*LINK_ERRORS), anyio.move_on_after(self.settings.linger):

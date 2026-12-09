@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import socket
 import struct
@@ -11,6 +12,7 @@ from contextlib import asynccontextmanager
 import anyio
 import msgspec
 import pytest
+from aioquic.quic.connection import NetworkAddress
 from conftest import a_webtransport_server, quic_client
 
 from pywire import quic, webtransport
@@ -259,6 +261,41 @@ async def test_a_server_closes_a_connection_that_never_opens_a_carrier() -> None
                 await server.accept() as listener,
             ):
                 await still_works(dialer, listener)
+
+
+async def test_a_clean_close_delivers_a_tail_that_was_lost() -> None:
+    """CONNECTION_CLOSE ends retransmission, so the close waits for the peer's acknowledgements."""
+    got = bytearray()
+    with anyio.fail_after(5):
+        async with a_webtransport_server() as (server, port), anyio.create_task_group() as tasks:
+
+            async def listen() -> None:
+                async with await server.accept() as listener:
+                    far = await listener.accept()
+                    with contextlib.suppress(anyio.EndOfStream):
+                        while True:
+                            got.extend(await far.receive())
+
+            tasks.start_soon(listen)
+            async with webtransport.dialing("127.0.0.1", port, quic_client()) as dialer:
+                sent = dialer._send
+                dropping = False
+
+                async def lossy(data: bytes, addr: NetworkAddress) -> None:
+                    if not dropping:
+                        await sent(data, addr)
+
+                dialer._send = lossy
+                near = await dialer.open("tail")
+                await near.send(b"head")
+                await dialer._drain()
+                dropping = True
+                await near.send(b"tail")
+                await near.send_eof()
+                await dialer._drain()
+                assert dialer._unacknowledged()
+                dropping = False
+    assert got == b"headtail"
 
 
 async def test_a_dial_to_nothing_fails() -> None:
