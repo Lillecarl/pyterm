@@ -126,6 +126,23 @@ async def test_a_ping_gets_a_pong_and_a_pong_is_ignored() -> None:
             assert isinstance(answer, Pong) and answer.payload == b"are you there"
 
 
+async def test_a_ping_does_not_wait_on_a_blocked_send() -> None:
+    """The mux's read path never waits on a send: a full link must not stall the reader at a ping."""
+    big = b"x" * (4 << 20)
+    with anyio.fail_after(5):
+        async with a_raw_client() as (client, server), anyio.create_task_group() as tasks:
+            tasks.start_soon(server.send, big)
+            await anyio.wait_all_tasks_blocked()
+            assert server._sending.locked(), "the send did not fill the link"
+            await client.send(Ping(payload=b"are you there"))
+            await client.send(BytesMessage(data=b"data"))
+            with anyio.fail_after(1):
+                assert await server.receive() == b"data"
+            assert await client.message() == big
+            answer = await client.event()
+            assert isinstance(answer, Pong) and answer.payload == b"are you there"
+
+
 async def test_text_breaks_the_socket() -> None:
     with anyio.fail_after(5):
         async with a_raw_client() as (client, server):

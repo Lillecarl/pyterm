@@ -63,6 +63,8 @@ class WebSocket(anyio.abc.ByteStream):
         self._pending = b""
         # A receive answers pings and closes, so a send can come from either side's task.
         self._sending = anyio.Lock()
+        self._pongs = bytearray()
+        """Pongs a receive queued while a send held the link. That send writes them after its own."""
 
     async def _send(self, event: Event) -> None:
         async with self._sending:
@@ -71,6 +73,29 @@ class WebSocket(anyio.abc.ByteStream):
             except LocalProtocolError as exc:
                 raise anyio.ClosedResourceError from exc
             await self._link.send(out)
+            await self._send_pongs()
+
+    async def _send_pongs(self) -> None:
+        """Write the queued pongs. The caller holds `_sending`."""
+        while self._pongs:
+            out, self._pongs = bytes(self._pongs), bytearray()
+            await self._link.send(out)
+
+    async def _pong(self, ping: Ping) -> None:
+        """Answer *ping* without waiting on a send that holds the link: the mux's read path never waits on one."""
+        try:
+            self._pongs += self._ws.send(ping.response())
+        except LocalProtocolError:
+            # This side sent its close frame: a pong may not follow it.
+            return
+        try:
+            self._sending.acquire_nowait()
+        except anyio.WouldBlock:
+            return
+        try:
+            await self._send_pongs()
+        finally:
+            self._sending.release()
 
     async def send(self, item: bytes) -> None:
         await self._send(BytesMessage(data=item))
@@ -89,7 +114,7 @@ class WebSocket(anyio.abc.ByteStream):
                 case BytesMessage(data=data):
                     self._pending = bytes(data)
                 case Ping() as ping:
-                    await self._send(ping.response())
+                    await self._pong(ping)
                 case Pong():
                     # RFC 6455 allows a pong that answers nothing, as a one-way heartbeat.
                     pass
