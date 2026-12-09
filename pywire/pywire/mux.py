@@ -470,7 +470,8 @@ class Mux:
                     if stream._eof_sent:
                         self._forget(stream)
             case h2.events.StreamReset(stream_id=ident, error_code=code):
-                if (parked := self._parked.pop(ident, None)) is not None:
+                # A refused spare came before the peer's stream limit did: `_park` heeds it on the next room.
+                if (parked := self._parked.pop(ident, None)) is not None and code != ErrorCodes.REFUSED_STREAM:
                     self._lost_spare(parked)
                 with contextlib.suppress(ValueError):
                     self._spares.remove(ident)

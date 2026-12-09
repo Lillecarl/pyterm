@@ -98,6 +98,18 @@ async def test_a_spare_reset_at_once_stops_the_spares(link: str) -> None:
                 pytest.fail("the listener found a spare the dialer should not have opened")
 
 
+async def test_spares_refused_before_the_stream_limit_arrived_come_back(link: str) -> None:
+    """The dialer parks before it knows the listener's limit; the listener refuses what is over it."""
+    with anyio.fail_after(5):
+        async with a_mux_pair(link, Settings(max_streams=2, spares=4)) as pair:
+            for turn in range(3):
+                far = await pair.listener.open(f"r{turn}")
+                near = await pair.dialer.accept()
+                assert near.label == far.label
+                await far.aclose()
+                await near.aclose()
+
+
 async def test_a_cut_link_breaks_every_stream_open_and_accept() -> None:
     with anyio.fail_after(5):
         async with a_mux_pair("inproc") as pair:
