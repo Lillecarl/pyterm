@@ -107,11 +107,14 @@ class MessageServer:
 
     async def accept(self) -> AbstractAsyncContextManager[Mux]:
         """The next carrier that arrived, whose block closes it."""
+        return Mux.over(Messages(await self.accept_stream()), Side.LISTENER, self.settings)
+
+    async def accept_stream(self) -> anyio.abc.ByteStream:
+        """The next carrier that arrived, as the stream of gRPC messages it is. The caller closes it."""
         try:
-            stream = await self._arrivals_receive.receive()
+            return await self._arrivals_receive.receive()
         except anyio.EndOfStream:
             raise anyio.BrokenResourceError("the server closed") from None
-        return Mux.over(Messages(stream), Side.LISTENER, self.settings)
 
     async def _listen(self, listener: anyio.abc.Listener[anyio.abc.ByteStream], tasks: anyio.abc.TaskGroup) -> None:
         try:
