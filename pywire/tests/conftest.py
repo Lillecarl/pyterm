@@ -31,8 +31,10 @@ class MuxPair:
 class Pair:
     dialer: Carrier
     listener: Carrier
-    sever: Callable[[], Awaitable[None]]
+    sever_dialer: Callable[[], Awaitable[None]]
     """Drop the dialer's link, or every lane it holds, without a goodbye."""
+    sever_listener: Callable[[], Awaitable[None]]
+    """The same from the listener's side."""
 
 
 async def _inproc() -> tuple[anyio.abc.ByteStream, anyio.abc.ByteStream, Faults | None]:
@@ -72,7 +74,7 @@ def _a_mux_carrier(link: str) -> Callable[[], AbstractAsyncContextManager[Pair]]
     @asynccontextmanager
     async def make() -> AsyncIterator[Pair]:
         async with a_mux_pair(link) as pair:
-            yield Pair(pair.dialer, pair.listener, pair.dialer._link.aclose)
+            yield Pair(pair.dialer, pair.listener, pair.dialer._link.aclose, pair.listener._link.aclose)
 
     return make
 
@@ -85,7 +87,7 @@ async def _a_sockets_pair() -> AsyncIterator[Pair]:
             Sockets.serving(await anyio.create_unix_listener(near), anyio.UNIXConnectable(far)) as dialer,
             Sockets.serving(await anyio.create_unix_listener(far), anyio.UNIXConnectable(near)) as listener,
         ):
-            yield Pair(dialer, listener, dialer.close)
+            yield Pair(dialer, listener, dialer.close, listener.close)
 
 
 @asynccontextmanager
@@ -119,7 +121,7 @@ async def _a_relay_carrier() -> AsyncIterator[Pair]:
                 async def sever() -> None:
                     connection.abort()
 
-                yield Pair(dialer, listener, sever)
+                yield Pair(dialer, listener, sever, listener._link.aclose)
 
 
 def _an_ssh_carrier(
@@ -142,7 +144,7 @@ def _an_ssh_carrier(
                     async def sever() -> None:
                         connection.abort()
 
-                    yield Pair(dialer, listener, sever)
+                    yield Pair(dialer, listener, sever, listener.close)
 
     return make
 

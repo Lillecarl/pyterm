@@ -133,13 +133,19 @@ async def test_closing_a_lane_early_ends_the_peers_reading(carrier: str) -> None
                     await far.receive()
 
 
-async def test_a_lost_link_ends_the_peers_lanes(carrier: str) -> None:
+@pytest.mark.parametrize("cut", ["dialer", "listener"])
+async def test_a_lost_link_ends_the_peers_lanes(carrier: str, cut: str) -> None:
     with anyio.fail_after(5):
         async with a_pair(carrier) as pair:
             near = await pair.dialer.open("s")
             await near.send(b"x")
             far = await pair.listener.accept()
             assert await far.receive() == b"x"
-            await pair.sever()
+            if cut == "dialer":
+                await pair.sever_dialer()
+                survivor = far
+            else:
+                await pair.sever_listener()
+                survivor = near
             with pytest.raises((anyio.BrokenResourceError, anyio.EndOfStream)):
-                await far.receive()
+                await survivor.receive()
