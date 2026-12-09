@@ -15,10 +15,13 @@ from pywire.framing import frame
 from pywire.websocket import WebSocketServer
 
 
-async def test_a_message_that_arrives_in_pieces_leaves_as_one_websocket_message() -> None:
+async def _a_socket_pair() -> tuple[anyio.abc.UNIXSocketStream, anyio.abc.UNIXSocketStream]:
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    near = await anyio.abc.UNIXSocketStream.from_socket(a)
-    far = await anyio.abc.UNIXSocketStream.from_socket(b)
+    return await anyio.abc.UNIXSocketStream.from_socket(a), await anyio.abc.UNIXSocketStream.from_socket(b)
+
+
+async def test_a_message_that_arrives_in_pieces_leaves_as_one_websocket_message() -> None:
+    near, far = await _a_socket_pair()
     message = frame(b"m" * 100_000) + frame(b"second")
     with anyio.fail_after(5):
         async with near, a_raw_client() as (client, server), anyio.create_task_group() as tasks:
@@ -28,6 +31,20 @@ async def test_a_message_that_arrives_in_pieces_leaves_as_one_websocket_message(
             assert await client.message() == frame(b"m" * 100_000)
             assert await client.message() == frame(b"second")
             tasks.cancel_scope.cancel()
+
+
+async def test_one_side_ending_leaves_the_other_linger_then_closes_both(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(edge, "LINGER", 0.1)
+    down_near, down_far = await _a_socket_pair()
+    up_near, up_far = await _a_socket_pair()
+    with anyio.fail_after(5):
+        async with down_near, up_far, anyio.create_task_group() as tasks:
+            tasks.start_soon(edge.bridge, down_far, up_near)
+            await down_near.send(frame(b"bye"))
+            await down_near.send_eof()
+            assert await _to_the_end(up_far) == frame(b"bye")
+            # The up side never ends, so only the linger ends the bridge, which closes the down side too.
+            assert await _to_the_end(down_near) == b""
 
 
 async def test_an_upstream_that_will_not_open_closes_only_its_carrier() -> None:

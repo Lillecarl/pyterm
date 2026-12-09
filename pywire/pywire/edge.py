@@ -89,9 +89,10 @@ async def _carry(down: anyio.abc.ByteStream, open_upstream: Opener) -> None:
 
 
 async def serve(server: MessageServer, open_upstream: Opener) -> None:
-    """Carry each carrier *server* takes on in a stream *open_upstream* opens, until the server closes.
+    """Carry each carrier *server* takes on in a stream *open_upstream* opens.
 
-    A carrier whose upstream fails to open is closed, and the edge goes on.
+    Returns once the server has closed and the last carrier has ended. A carrier
+    whose upstream fails to open is closed, and the edge goes on.
     """
     async with anyio.create_task_group() as tasks:
         while True:
