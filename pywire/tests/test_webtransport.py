@@ -15,7 +15,8 @@ from conftest import a_webtransport_server, quic_client
 
 from pywire import webtransport
 from pywire.framing import frame
-from pywire.webtransport import Greeting, Settings, Transport, TransportLane
+from pywire.quic import QuicLane
+from pywire.webtransport import Greeting, Settings, Transport
 
 
 @asynccontextmanager
@@ -31,12 +32,12 @@ async def a_session(
                 yield dialer, listener
 
 
-def a_raw_stream(transport: Transport, first: bytes, *, unidirectional: bool = False) -> TransportLane:
+def a_raw_stream(transport: Transport, first: bytes, *, unidirectional: bool = False) -> QuicLane:
     """A stream that starts with *first*, not with a greeting of this side's, watched as a lane."""
     assert transport._session is not None
     ident = transport._h3.create_webtransport_stream(transport._session, is_unidirectional=unidirectional)
     transport._quic.send_stream_data(ident, first)
-    lane = transport._lanes[ident] = TransportLane(transport, ident, "raw")
+    lane = transport._lanes[ident] = QuicLane(transport, ident, "raw")
     transport._wake()
     return lane
 
