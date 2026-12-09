@@ -15,6 +15,10 @@
     its reader takes the data, not when the data arrives. Without it a lane
     nobody reads buffers without limit (upstream issue 875; fork bookmark
     `manual-stream-flow-control`).
+  - `QuicConnection.get_stream_send_backlog()`: the bytes written to a
+    stream that were never sent. `send_stream_data()` buffers without
+    limit, so a writer waits for the backlog to shrink (fork bookmark
+    `stream-send-backlog`).
 
   # Type
 
@@ -40,8 +44,8 @@ rec {
         src = fetchFromGitHub {
           owner = "Lillecarl";
           repo = "aioquic";
-          rev = "1aafcbe9d52d4d96ad5bbe12327d74cf0464bb57";
-          hash = "sha256-N+TqiAkpLYCb0NgkGK1Y4MaAuqG+r8ToPp8OGZRBnkw=";
+          rev = "0a2a7f59ac5332144080b816f54c3698f8860526";
+          hash = "sha256-ZdbdQUiykriMpLExCMirUpeMzmY4O0y9Myp03rrCjWA=";
         };
       };
 }
