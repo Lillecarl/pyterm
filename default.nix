@@ -114,6 +114,7 @@ let
     sources.ptkhx
     sources.fairclock
     sources.zmqlab
+    sources.pywire
   ];
 
   /**
@@ -147,6 +148,7 @@ let
     "ptkhx"
     "fairclock"
     "zmqlab"
+    "pywire"
     "maturin"
   ];
 
@@ -202,6 +204,13 @@ let
     zmqlab = final.callPackage (sources.zmqlab + "/package.nix") {
       inherit (ps) mkProject;
       inherit (pkgs) ruff openssh nss_wrapper;
+    };
+
+    # The messaging library: streams over any reliable transport, and
+    # ZeroMQ-style patterns on top. A placeholder name and no gate yet.
+    pywire = final.callPackage (sources.pywire + "/package.nix") {
+      inherit (ps) mkProject;
+      inherit (pkgs) ruff;
     };
 
     # Plain imports made lazy at import time. The standard library alone,
@@ -490,6 +499,7 @@ let
         ptkhx
         fairclock
         zmqlab
+        pywire
         pymux-ai
         ;
 
@@ -655,6 +665,8 @@ rec {
 
   zmqlab = default.zmqlab;
 
+  pywire = default.pywire;
+
   # pymux's AI plugins, for `pymux.withPlugins`; reached here for its checks.
   pymux-ai = default.pymux-ai;
 
@@ -720,6 +732,8 @@ rec {
         "pyte-roaming"
         "zmqlab-unit"
         "zmqlab-ruff"
+        "pywire-unit"
+        "pywire-ruff"
       ];
     };
   };
@@ -982,6 +996,9 @@ rec {
     # The ZeroMQ lab. Not a gate: `checks.all` leaves both out.
     zmqlab-unit = zmqlab.checks.unit;
     zmqlab-ruff = zmqlab.checks.ruff;
+    # The messaging library. Not a gate yet: `checks.all` leaves both out.
+    pywire-unit = pywire.checks.unit;
+    pywire-ruff = pywire.checks.ruff;
     # The Claude Code encourager with a model that answers from a list.
     pymux-ai-unit = pymux-ai.checks.unit;
     pymux-ai-ruff = pymux-ai.checks.ruff;

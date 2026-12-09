@@ -1,0 +1,47 @@
+# The suites that judge the library. Neither is a gate yet: `checks.all`
+# leaves both out.
+{
+  testEnv,
+  callPackage,
+  testSources,
+  ruff,
+}:
+let
+  # The library has no repository of its own, so it takes the root's suite.
+  inherit (callPackage ../../nix/shared/suite.nix { }) suite;
+
+  # Narrow a run while hunting:
+  #
+  #     PYWIRE_TESTS=tests/test_mux.py nix build --file . checks.pywire-unit
+  selection = builtins.getEnv "PYWIRE_TESTS";
+
+  prepare = ''
+    cp -r ${testSources}/tests .
+    cp ${testSources}/pyproject.toml .
+    chmod -R +w .
+    export HOME="$TMPDIR"
+    export LANG=C.UTF-8
+  '';
+in
+{
+  unit = suite {
+    name = "pywire-unit";
+    inputs = [ testEnv ];
+    env = { inherit selection; };
+    setup = prepare;
+    # A hang dumps its stacks at `faulthandler_timeout` and ends here, so
+    # the run keeps the dump.
+  } "timeout 120 python -m pytest $selection -q -p no:cacheprovider";
+
+  ruff = suite {
+    name = "pywire-ruff";
+    inputs = [ ruff ];
+    setup = prepare + ''
+      cp -r ${testSources}/pywire .
+    '';
+  } ''
+    export RUFF_CACHE_DIR="$TMPDIR/ruff"
+    ruff check pywire tests
+    ruff format --check pywire tests
+  '';
+}
