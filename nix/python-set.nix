@@ -143,6 +143,20 @@ let
 in
 {
   /*
+    One nixpkgs-style Python package, lifted into a builders set for
+    `python` the way the nixpkgs roots are. For a package the set takes
+    from elsewhere than nixpkgs' own python set, such as a fork.
+
+    Type: lift :: Python -> derivation -> derivation
+  */
+  lift =
+    python:
+    liftNixpkgsPackage {
+      hacks = callPackage pyproject-nix.build.hacks { };
+      inherit python;
+    };
+
+  /*
     The nixpkgs packages a set of our own projects depend on, read out of
     their pyproject.toml files.
 

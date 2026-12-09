@@ -182,6 +182,9 @@ let
     for the one it was handed.
   */
   overlay = final: _prev: {
+    # anyio from our fork, in this set alone: `nix/anyio.nix` says why.
+    anyio = ps.lift final.python (pkgs.callPackage ./nix/anyio.nix { } final.python);
+
     # The test equipment the collection's suites share: the seats, the
     # drivers, the budgets. It takes the floor the widgets take and never
     # a layer above it, so every repository's checks can take it as an

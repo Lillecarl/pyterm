@@ -192,8 +192,7 @@ pyFinal: pyPrev: {
     ];
   });
 
-  # The version comes from `python-pins.nix`. Its own TLS tests
-  # fail on 3.15 -- 3.15 hardened the server side against a
+  # anyio's own TLS tests fail on 3.15 -- 3.15 hardened the server side against a
   # hostname -- and a handful of others trip over
   # unraisable-exception warnings 3.15 emits where 3.14 stayed
   # silent. None of it is the paths the collection drives
