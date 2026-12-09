@@ -1,0 +1,430 @@
+"""Many byte streams over one, on HTTP/2, for a transport with no streams of its own.
+
+`h2` does the framing, flow control, pings and resets; this module drives it
+with anyio. A stream open is a request whose `:path` is the stream's label,
+answered at once with status 200.
+
+Two choices differ from a web server:
+
+- Both sides open streams: the dialer on odd ids, the listener on even ids.
+  RFC 9113 lets only the client open one; `h2` accepts both, so this holds
+  between two of these muxes, not through an HTTP/2 proxy.
+- The connection window is credited as bytes arrive and each stream's window
+  as its reader consumes them. HTTP/2's connection window would otherwise let
+  one stream nobody reads stop every other one. Memory stays bounded by the
+  stream windows: `window` times `max_streams`.
+
+Data leaves through one writer, which serializes a stream's bytes only when it
+is about to send them. So window updates, pings and resets never queue behind
+more than one batch of data.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import enum
+import os
+import time
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Final
+
+import anyio
+import anyio.abc
+import anyio.lowlevel
+import h2.config
+import h2.connection
+import h2.events
+import h2.exceptions
+import h2.settings
+from h2.errors import ErrorCodes
+
+from pywire.signal import Signal
+
+LINK_ERRORS: Final = (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError, OSError)
+
+MAX_WINDOW: Final = 2**31 - 1
+"""HTTP/2's largest flow-control window."""
+
+DEFAULT_WINDOW: Final = 65535
+"""The window HTTP/2 starts every connection and stream with."""
+
+OPEN_METHOD: Final = b"POST"
+OPENED: Final = [(b":status", b"200")]
+
+
+class Side(enum.Enum):
+    DIALER = 1
+    """The HTTP/2 client. Opens odd ids."""
+    LISTENER = 2
+    """The HTTP/2 server. Opens even ids."""
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    window: int = 256 * 1024
+    """Bytes the peer may send on one stream before this side's reader takes them."""
+    send_buffer: int = 256 * 1024
+    """Bytes one stream's `send` queues before it waits for the writer."""
+    pending_opens: int = 64
+    """Streams the peer opened that wait for `accept`. More are refused."""
+    max_streams: int = 1024
+    """Streams the peer may hold open at once. HTTP/2 refuses more."""
+    batch: int = 64 * 1024
+    """Bytes of data the writer joins into one send on the link."""
+    linger: float = 5.0
+    """Seconds a closing mux waits for its queued bytes to reach the link."""
+
+
+class MuxStream(anyio.abc.ByteStream):
+    """One stream of a `Mux`. `label` is what the opener named it."""
+
+    def __init__(self, mux: Mux, ident: int, label: str) -> None:
+        self.mux = mux
+        self.ident = ident
+        self.label = label
+        self._outbox = bytearray()
+        self._eof_queued = False
+        self._eof_sent = False
+        self._inbox = bytearray()
+        self._consumed = 0
+        self._eof_received = False
+        self._closed = False
+        self._failure: BaseException | None = None
+        self._changed = Signal()
+
+    def __repr__(self) -> str:
+        return f"<MuxStream {self.ident} {self.label!r}>"
+
+    def _check_send(self) -> None:
+        if self._closed or self._eof_queued:
+            raise anyio.ClosedResourceError
+        if self._failure is not None:
+            raise anyio.BrokenResourceError from self._failure
+
+    async def send(self, item: bytes) -> None:
+        await anyio.lowlevel.checkpoint()
+        view = memoryview(item)
+        limit = self.mux.settings.send_buffer
+        while view:
+            self._check_send()
+            room = limit - len(self._outbox)
+            if room <= 0:
+                await self._changed.wait()
+                continue
+            self._outbox += view[:room]
+            view = view[room:]
+            self.mux._ready(self)
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        await anyio.lowlevel.checkpoint()
+        while True:
+            if self._closed:
+                raise anyio.ClosedResourceError
+            if self._inbox:
+                data = bytes(self._inbox[:max_bytes])
+                del self._inbox[:max_bytes]
+                self._consumed += len(data)
+                self._grant()
+                return data
+            if self._failure is not None:
+                raise anyio.BrokenResourceError from self._failure
+            if self._eof_received:
+                raise anyio.EndOfStream
+            await self._changed.wait()
+
+    def _grant(self) -> None:
+        """Give consumed bytes back to the sender, half a window at a time, to keep updates few."""
+        if self._eof_received or self._failure is not None:
+            return
+        if self._consumed < self.mux.settings.window // 2:
+            return
+        self.mux._grant(self.ident, self._consumed)
+        self._consumed = 0
+
+    async def send_eof(self) -> None:
+        await anyio.lowlevel.checkpoint()
+        self._check_send()
+        self._eof_queued = True
+        self.mux._ready(self)
+
+    async def aclose(self) -> None:
+        await anyio.lowlevel.checkpoint()
+        if self._closed:
+            return
+        self._closed = True
+        if not (self._eof_sent and self._eof_received) and self._failure is None:
+            self.mux._reset(self.ident, ErrorCodes.CANCEL)
+        self.mux._forget(self)
+        self._changed.fire()
+
+    def _arrived(self, data: bytes) -> None:
+        self._inbox += data
+        self._changed.fire()
+
+    def _ended(self) -> None:
+        self._eof_received = True
+        self._changed.fire()
+
+    def _break(self, failure: BaseException, *, discard: bool) -> None:
+        """The stream is reset, or its link is gone. A reset discards what is unread; a lost link does not."""
+        self._failure = failure
+        if discard:
+            self._inbox.clear()
+        self._outbox.clear()
+        self._changed.fire()
+
+
+class Mux:
+    """Streams over one link. Make one with `Mux.over`."""
+
+    def __init__(self, link: anyio.abc.ByteStream, side: Side, settings: Settings) -> None:
+        self.settings = settings
+        self.refused = 0
+        """Streams the peer opened that this side reset, for want of room."""
+        self._link = link
+        config = h2.config.H2Configuration(client_side=side is Side.DIALER, header_encoding=None)
+        self._h2 = h2.connection.H2Connection(config)
+        self._streams: dict[int, MuxStream] = {}
+        self._sending: deque[MuxStream] = deque()
+        self._outgoing = Signal()
+        self._idle = False
+        """The writer has sent everything `h2` holds. Only `_wake` and the writer change it."""
+        self._flushed = Signal()
+        self._room = Signal()
+        """Fires when the peer may take another stream: one closed, or its limit rose."""
+        self._accept_send, self._accept_receive = anyio.create_memory_object_stream[MuxStream](settings.pending_opens)
+        self._pings: dict[bytes, anyio.Event] = {}
+        self._failure: BaseException | None = None
+
+    @classmethod
+    @asynccontextmanager
+    async def over(cls, link: anyio.abc.ByteStream, side: Side, settings: Settings | None = None) -> AsyncIterator[Mux]:
+        """Run a mux on *link* for the life of the block, then flush it and close the link."""
+        mux = cls(link, side, settings or Settings())
+        mux._h2.initiate_connection()
+        # No MAX_FRAME_SIZE above HTTP/2's 16 KiB: h2 4.4.1 applies a raised limit only from
+        # its next `receive_data`, so a larger frame read with the peer's ACK fails the link.
+        mux._h2.update_settings(
+            {
+                h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: mux.settings.window,
+                h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: mux.settings.max_streams,
+            }
+        )
+        mux._h2.increment_flow_control_window(MAX_WINDOW - DEFAULT_WINDOW)
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(mux._read)
+            tasks.start_soon(mux._write)
+            try:
+                yield mux
+            finally:
+                with anyio.CancelScope(shield=True):
+                    if mux._failure is None:
+                        with anyio.move_on_after(mux.settings.linger):
+                            await mux._drain()
+                        with contextlib.suppress(h2.exceptions.ProtocolError):
+                            mux._h2.close_connection()
+                        with contextlib.suppress(*LINK_ERRORS), anyio.move_on_after(mux.settings.linger):
+                            await link.send(mux._h2.data_to_send())
+                    mux._fail(anyio.ClosedResourceError("the mux closed"))
+                    tasks.cancel_scope.cancel()
+                    await link.aclose()
+
+    @property
+    def failure(self) -> BaseException | None:
+        """Why the mux stopped: the link broke, the peer broke the protocol, or it closed."""
+        return self._failure
+
+    async def open(self, label: str) -> MuxStream:
+        await anyio.lowlevel.checkpoint()
+        while True:
+            self._check()
+            if self._h2.open_outbound_streams < self._h2.remote_settings.max_concurrent_streams:
+                break
+            await self._room.wait()
+        ident = self._h2.get_next_available_stream_id()
+        headers = [
+            (b":method", OPEN_METHOD),
+            (b":scheme", b"http"),
+            (b":authority", b"pywire"),
+            (b":path", b"/" + label.encode()),
+        ]
+        self._h2.send_headers(ident, headers)
+        stream = self._streams[ident] = MuxStream(self, ident, label)
+        self._wake()
+        return stream
+
+    async def accept(self) -> MuxStream:
+        try:
+            return await self._accept_receive.receive()
+        except anyio.EndOfStream:
+            self._check()
+            raise
+
+    async def ping(self) -> float:
+        """Seconds a ping takes to come back. It passes queued data."""
+        self._check()
+        nonce = os.urandom(8)
+        answered = self._pings[nonce] = anyio.Event()
+        start = time.monotonic()
+        self._h2.ping(nonce)
+        self._wake()
+        await answered.wait()
+        self._check()
+        return time.monotonic() - start
+
+    def _wake(self) -> None:
+        self._idle = False
+        self._outgoing.fire()
+
+    def _check(self) -> None:
+        if self._failure is not None:
+            raise anyio.BrokenResourceError from self._failure
+
+    def _ready(self, stream: MuxStream) -> None:
+        if stream not in self._sending:
+            self._sending.append(stream)
+        self._wake()
+
+    def _grant(self, ident: int, amount: int) -> None:
+        with contextlib.suppress(h2.exceptions.StreamClosedError, KeyError):
+            self._h2.increment_flow_control_window(amount, ident)
+            self._wake()
+
+    def _reset(self, ident: int, code: ErrorCodes) -> None:
+        with contextlib.suppress(h2.exceptions.StreamClosedError, KeyError):
+            self._h2.reset_stream(ident, code)
+            self._wake()
+
+    def _forget(self, stream: MuxStream) -> None:
+        if self._streams.get(stream.ident) is stream:
+            del self._streams[stream.ident]
+        with contextlib.suppress(ValueError):
+            self._sending.remove(stream)
+        self._room.fire()
+
+    async def _drain(self) -> None:
+        self._wake()
+        while self._failure is None and (self._sending or not self._idle):
+            await self._flushed.wait()
+
+    def _serialize(self) -> None:
+        """Turn queued stream bytes into DATA frames, a frame per stream in turn, up to one batch."""
+        size = 0
+        blocked: list[MuxStream] = []
+        while self._sending and size < self.settings.batch:
+            stream = self._sending.popleft()
+            if stream._outbox:
+                allowed = min(
+                    len(stream._outbox),
+                    self._h2.local_flow_control_window(stream.ident),
+                    self._h2.max_outbound_frame_size,
+                )
+                if allowed == 0:
+                    blocked.append(stream)
+                    continue
+                self._h2.send_data(stream.ident, bytes(stream._outbox[:allowed]))
+                del stream._outbox[:allowed]
+                size += allowed
+                stream._changed.fire()
+            if not stream._outbox and stream._eof_queued and not stream._eof_sent:
+                self._h2.end_stream(stream.ident)
+                stream._eof_sent = True
+                if stream._eof_received:
+                    self._forget(stream)
+            if stream._outbox:
+                self._sending.append(stream)
+        self._sending.extend(blocked)
+
+    async def _write(self) -> None:
+        try:
+            while self._failure is None:
+                self._serialize()
+                out = self._h2.data_to_send()
+                if not out:
+                    self._idle = True
+                    self._flushed.fire()
+                    await self._outgoing.wait()
+                    continue
+                await self._link.send(out)
+        except LINK_ERRORS as exc:
+            self._fail(exc)
+            with anyio.CancelScope(shield=True):
+                await self._link.aclose()
+
+    async def _read(self) -> None:
+        try:
+            while self._failure is None:
+                for event in self._h2.receive_data(await self._link.receive()):
+                    self._dispatch(event)
+                self._wake()
+        except (*LINK_ERRORS, h2.exceptions.ProtocolError) as exc:
+            self._fail(exc)
+        # The peer learns of a failure only when the link goes.
+        with anyio.CancelScope(shield=True):
+            await self._link.aclose()
+
+    def _dispatch(self, event: h2.events.Event) -> None:
+        """Act on one event. Never awaits: the link waits on nothing a stream does."""
+        match event:
+            case h2.events.RequestReceived(stream_id=ident, headers=headers):
+                self._opened(ident, dict(headers or []))
+            case h2.events.DataReceived(stream_id=ident, data=data, flow_controlled_length=length):
+                if length:
+                    self._h2.increment_flow_control_window(length)
+                if (stream := self._streams.get(ident)) is not None:
+                    stream._arrived(data)
+            case h2.events.StreamEnded(stream_id=ident):
+                if (stream := self._streams.get(ident)) is not None:
+                    stream._ended()
+                    if stream._eof_sent:
+                        self._forget(stream)
+            case h2.events.StreamReset(stream_id=ident, error_code=code):
+                if (stream := self._streams.get(ident)) is not None:
+                    self._forget(stream)
+                    stream._break(anyio.BrokenResourceError(f"the peer reset stream {ident}: {code!r}"), discard=True)
+            case h2.events.PingAckReceived(ping_data=nonce):
+                if (answered := self._pings.pop(bytes(nonce or b""), None)) is not None:
+                    answered.set()
+            case h2.events.RemoteSettingsChanged() | h2.events.WindowUpdated():
+                self._room.fire()
+            case h2.events.ConnectionTerminated(error_code=code):
+                self._fail(anyio.BrokenResourceError(f"the peer closed the connection: {code!r}"))
+            case _:
+                pass
+
+    def _opened(self, ident: int, headers: dict[bytes, bytes]) -> None:
+        path = headers.get(b":path", b"/")
+        stream = MuxStream(self, ident, path.removeprefix(b"/").decode(errors="replace"))
+        if len(self._streams) >= self.settings.max_streams:
+            self._refuse(ident)
+            return
+        try:
+            self._accept_send.send_nowait(stream)
+        except anyio.WouldBlock:
+            self._refuse(ident)
+            return
+        self._streams[ident] = stream
+        self._h2.send_headers(ident, OPENED)
+
+    def _refuse(self, ident: int) -> None:
+        self.refused += 1
+        self._h2.reset_stream(ident, ErrorCodes.REFUSED_STREAM)
+
+    def _fail(self, failure: BaseException) -> None:
+        if self._failure is not None:
+            return
+        self._failure = failure
+        for stream in self._streams.values():
+            stream._break(failure, discard=False)
+        self._streams.clear()
+        self._sending.clear()
+        self._accept_send.close()
+        for answered in self._pings.values():
+            answered.set()
+        self._pings.clear()
+        self._outgoing.fire()
+        self._flushed.fire()
+        self._room.fire()
