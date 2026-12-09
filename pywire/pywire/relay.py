@@ -52,12 +52,18 @@ async def _outbound(socket: anyio.abc.SocketStream, sink: int) -> None:
 
 
 async def relay(path: str, source: int, sink: int) -> None:
-    """Carry bytes both ways until each direction ends; either failure ends both."""
+    """Carry bytes both ways; the end of the socket ends the relay.
+
+    Closing stdout is not always an EOF: an sshd built without USE_PIPES gives
+    the command one socketpair for stdin and stdout. So the relay exits and
+    does not wait for stdin, or a dialer would never learn the listener is gone.
+    """
     os.set_blocking(source, False)
     os.set_blocking(sink, False)
     async with await anyio.connect_unix(path) as socket, anyio.create_task_group() as tasks:
         tasks.start_soon(_inbound, source, socket)
-        tasks.start_soon(_outbound, socket, sink)
+        await _outbound(socket, sink)
+        tasks.cancel_scope.cancel()
 
 
 def main() -> None:
