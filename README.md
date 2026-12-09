@@ -20,6 +20,11 @@ fills from this one: "The repository of each source", at the end, says how.
 Each one's `main` is the export, and `archive/pre-josh/<branch>` holds every
 branch it had before.
 
+Two more directories are labs, with no repository of their own and no gate:
+`pywire`, a messaging library of lanes over any reliable transport, under a
+placeholder name (Lillecarl/pyterm#1108), and `zmqlab`, the ZeroMQ experiment
+it grew from (Lillecarl/pyterm#1107).
+
 **prompt-toolkit is not in this repository.** Every patch to it has to be one
 upstream could take, so it stays a branch of a fork of upstream's own
 repository,
@@ -391,6 +396,10 @@ run needs the ptterm that this collection assembled:
     nix build --file . checks.ptkhx-ruff # its style
     nix build --file . checks.fairclock-unit # fair deadlines (FAIRCLOCK_TESTS narrows it)
     nix build --file . checks.fairclock-ruff # its style
+    nix build --file . checks.pywire-unit # lanes and sessions over every carrier (PYWIRE_TESTS narrows it)
+    nix build --file . checks.pywire-ruff # its style
+    nix build --file . checks.zmqlab-unit # the ZeroMQ lab's findings
+    nix build --file . checks.zmqlab-ruff # its style
     nix build --file . checks.pymux-ai-unit # the encourager, with a model that answers from a list (PYMUX_AI_TESTS narrows it)
     nix build --file . checks.pymux-ai-ruff # its style
     nix build --file . checks.aimock-fixtures # the mock model API answers every wire format
