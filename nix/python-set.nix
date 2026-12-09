@@ -53,7 +53,12 @@ let
     pkg:
     lib.isDerivation pkg && pkg ? pythonModule && !(lib.hasPrefix "python3" (pkg.pname or pkg.name));
 
-  propagatedOf = pkg: lib.filter isPythonModule (pkg.propagatedBuildInputs or [ ]);
+  # A propagated input can name an output other than `out`: nixpkgs' aioquic
+  # propagates pyopenssl's `dev`, which holds no modules, and a set that lifted
+  # it would install an empty package. Not `lib.getOutput "out"`: it keeps an
+  # output that was chosen on purpose, and this one was.
+  propagatedOf =
+    pkg: map (p: p.out or p) (lib.filter isPythonModule (pkg.propagatedBuildInputs or [ ]));
 
   /*
     Every nixpkgs Python package reachable from `roots` by propagation,
