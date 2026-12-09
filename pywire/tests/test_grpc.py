@@ -12,8 +12,9 @@ import grpc
 import grpc.aio
 import pytest
 from anyio.streams.buffered import BufferedByteReceiveStream
-from conftest import an_nginx
+from conftest import a_free_udp_port, an_nginx, quic_client
 
+from pywire import calls
 from pywire.framing import frame, read_message
 from pywire.mux import Mux, MuxArrivals, Side
 
@@ -61,6 +62,20 @@ async def test_a_proxy_with_no_backend_breaks_the_lane() -> None:
             assert "HTTP status 502" in str(raised.value.__cause__)
 
 
+async def test_a_proxy_with_no_backend_breaks_an_http3_lane() -> None:
+    with anyio.fail_after(10), tempfile.TemporaryDirectory() as where:
+        port = a_free_udp_port()
+        async with (
+            an_nginx(where, quic_port=port),
+            calls.dialing("127.0.0.1", port, quic_client(), calls.Settings(spares=0), "localhost") as dialer,
+        ):
+            lane = await dialer.open("x")
+            await lane.send_eof()
+            with pytest.raises(anyio.BrokenResourceError) as raised:
+                await lane.receive()
+            assert "HTTP status 502" in str(raised.value.__cause__)
+
+
 async def test_a_lane_calls_a_grpc_server() -> None:
     """A gRPC server answers the dialer's spares with UNIMPLEMENTED, which stops them and breaks nothing else."""
     server = grpc.aio.server(options=NO_PROXY)
@@ -71,18 +86,44 @@ async def test_a_lane_calls_a_grpc_server() -> None:
     try:
         with anyio.fail_after(10):
             async with Mux.over(await anyio.connect_tcp("127.0.0.1", port), Side.DIALER) as mux:
-                lane = await mux.open("echo.Echo/Bidi")
-                await lane.send(frame(b"one") + frame(b"two"))
-                await lane.send_eof()
-                reader = BufferedByteReceiveStream(lane)
-                assert [await read_message(reader, 64) for _ in range(2)] == [b"one", b"two"]
-                with pytest.raises(anyio.EndOfStream):
-                    await read_message(reader, 64)
-
-                missing = await mux.open("echo.Echo/Missing")
-                await missing.send_eof()
-                with pytest.raises(anyio.BrokenResourceError) as raised:
-                    await missing.receive()
-                assert "grpc-status 12" in str(raised.value.__cause__)
+                await calls_echo(mux)
     finally:
         await server.stop(None)
+
+
+async def test_an_http3_lane_calls_a_grpc_server_through_nginx() -> None:
+    """nginx takes the call over HTTP/3 and passes it over HTTP/2 to grpcio, which answers the spares too."""
+    server = grpc.aio.server(options=NO_PROXY)
+    methods = {"Bidi": grpc.stream_stream_rpc_method_handler(echo)}
+    server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("echo.Echo", methods),))
+    with tempfile.TemporaryDirectory() as where:
+        server.add_insecure_port(f"unix:{where}/back")
+        await server.start()
+        try:
+            port = a_free_udp_port()
+            with anyio.fail_after(10):
+                async with (
+                    an_nginx(where, quic_port=port),
+                    calls.dialing("127.0.0.1", port, quic_client(), authority="localhost") as dialer,
+                ):
+                    await calls_echo(dialer)
+                    assert not dialer._parking, "grpcio answered a spare without a label"
+        finally:
+            await server.stop(None)
+
+
+async def calls_echo(carrier: Mux | calls.Calls) -> None:
+    """Call the echo server's method twice, and a method it lacks."""
+    lane = await carrier.open("echo.Echo/Bidi")
+    await lane.send(frame(b"one") + frame(b"two"))
+    await lane.send_eof()
+    reader = BufferedByteReceiveStream(lane)
+    assert [await read_message(reader, 64) for _ in range(2)] == [b"one", b"two"]
+    with pytest.raises(anyio.EndOfStream):
+        await read_message(reader, 64)
+
+    missing = await carrier.open("echo.Echo/Missing")
+    await missing.send_eof()
+    with pytest.raises(anyio.BrokenResourceError) as raised:
+        await missing.receive()
+    assert "grpc-status 12" in str(raised.value.__cause__)
