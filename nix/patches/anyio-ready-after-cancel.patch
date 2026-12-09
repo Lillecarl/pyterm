@@ -32,15 +32,15 @@
          f.add_done_callback(callback)
          return f
 
-@@ -1641,7 +1648,7 @@
+@@ -1746,7 +1753,7 @@
                      return UNIXSocketStream(client_sock)
                  except BlockingIOError:
-                     f: asyncio.Future = asyncio.Future()
+                     f = self._accept_future = self._loop.create_future()
 -                    self._loop.add_reader(self.__raw_socket, f.set_result, None)
 +                    self._loop.add_reader(self.__raw_socket, _set_result_unless_done, f)
-                     f.add_done_callback(
-                         lambda _: self._loop.remove_reader(self.__raw_socket)
-                     )
+                     try:
+                         await f
+                     finally:
 @@ -2798,7 +2805,7 @@
                  raw_socket.connect(path)
              except BlockingIOError:

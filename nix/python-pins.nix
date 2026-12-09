@@ -1,5 +1,6 @@
 {
   fetchFromGitHub,
+  fetchPypi,
   fetchurl,
   unzip,
 }:
@@ -22,10 +23,21 @@ _pyFinal: pyPrev: {
   # and the loop reports `InvalidStateError`. A peer link that is
   # cancelled as the owner's packet arrives hits it on every
   # shutdown under load (`test_a_target_here_names_the_pane_there`).
-  # Unfixed in anyio's main as of 4.15.1. Lillecarl/pyterm#761.
-  anyio = pyPrev.anyio.overridePythonAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./patches/anyio-ready-after-cancel.patch ];
-  });
+  # Unfixed in anyio's release as of 4.16.0. Lillecarl/pyterm#761.
+  #
+  # 4.16.0, because 4.15.1 never wakes an `accept()` pending on a UNIX
+  # listener that another task closes (upstream #1289). pywire's
+  # `SessionServer.serve_all` ends when its listener closes.
+  anyio = pyPrev.anyio.overridePythonAttrs rec {
+    version = "4.16.0";
+    src = fetchPypi {
+      pname = "anyio";
+      inherit version;
+      hash = "sha256-WbsDJRkHmD0WA9J8MIfdsekymeohY63NujeJmk+xL/s=";
+    };
+    # Not nixpkgs' patches: its one, a TLS test fix (818e4ac), is in 4.16.0.
+    patches = [ ./patches/anyio-ready-after-cancel.patch ];
+  };
 
   # Async connections, and async callbacks that run on the event loop,
   # arrived in 3.52; 3.54 fixes leaks and crashes in error handling.
