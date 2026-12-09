@@ -11,14 +11,16 @@ from dataclasses import dataclass
 
 import anyio
 import pytest
-from conftest import CARRIERS, Sever
+from conftest import CARRIERS, Network, Sever, a_tunnel_network
 
+from pywire import tunnel
 from pywire.carrier import Arrivals, Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, MuxArrivals, Side
 from pywire.session import Channel, Session, SessionLost, SessionServer, Settings
 from pywire.signal import Signal
 from pywire.sockets import Sockets, SocketsServer
+from pywire.tunnel import TunnelServer
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,15 +36,16 @@ class Sessions:
 
 
 @asynccontextmanager
-async def a_session_over(carrier: str, settings: Settings | None = None) -> AsyncIterator[Sessions]:
-    """A session over one kind of carrier, which the dialer dials anew after each loss."""
+async def a_session_over(carrier: str | Network, settings: Settings | None = None) -> AsyncIterator[Sessions]:
+    """A session over one kind of carrier, by name in `CARRIERS` or as a network, which the dialer dials anew after each loss."""
+    network = CARRIERS[carrier] if isinstance(carrier, str) else carrier
     severs: dict[str, list[Sever]] = {"dialer": [], "listener": []}
 
     async def serve(listener: Carrier, sever: Sever) -> None:
         severs["listener"].append(sever)
         await server.serve(listener)
 
-    async with SessionServer.running(settings) as server, CARRIERS[carrier](serve) as dial:
+    async with SessionServer.running(settings) as server, network(serve) as dial:
 
         @asynccontextmanager
         async def redial() -> AsyncIterator[Carrier]:
@@ -381,6 +384,24 @@ async def test_an_idle_healthy_carrier_outlives_many_heartbeats(listener_heartbe
             assert sessions.dialer.carriers == sessions.listener.carriers == 1
 
 
+@pytest.mark.parametrize(
+    ("heartbeat", "steady"), [pytest.param(0.2, True, id="beats"), pytest.param(3.0, False, id="quiet")]
+)
+async def test_the_heartbeat_keeps_a_tunnel_through_nginx_open(heartbeat: float, steady: bool) -> None:
+    """nginx resets a call quiet for its timeouts, 1 s here. A heartbeat under that keeps the tunnel; one over it redials."""
+    settings = Settings(heartbeat=heartbeat, heartbeat_timeout=heartbeat * 4)
+    with anyio.fail_after(10):
+        async with a_session_over(a_tunnel_network(proxied=True, timeout="1s"), settings) as sessions:
+            near = await sessions.dialer.open("c")
+            await near.send(b"before")
+            far = await sessions.listener.accept()
+            assert await far.receive() == b"before"
+            await anyio.sleep(2.5)
+            await near.send(b"after")
+            assert await far.receive() == b"after"
+            assert (sessions.dialer.carriers == 1) is steady
+
+
 def test_a_heartbeat_timeout_must_exceed_the_heartbeat() -> None:
     with pytest.raises(ValueError, match="heartbeat"):
         Settings(heartbeat=1, heartbeat_timeout=1)
@@ -449,7 +470,7 @@ async def test_a_listener_that_forgot_the_session_ends_it() -> None:
                     await channel.receive()
 
 
-@pytest.mark.parametrize("kind", ["sockets", "mux"])
+@pytest.mark.parametrize("kind", ["sockets", "mux", "tunnel"])
 async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
     """A server that takes carriers from a listener carries a session across a lost one, and ends with the listener."""
     with anyio.fail_after(10), tempfile.TemporaryDirectory() as where:
@@ -462,6 +483,9 @@ async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
             if kind == "sockets":
                 async with SocketsServer.serving(listener, anyio.UNIXConnectable) as sockets:
                     yield sockets
+            elif kind == "tunnel":
+                async with TunnelServer.serving(listener) as tunnels:
+                    yield tunnels
             else:
                 async with listener:
                     yield MuxArrivals(listener)
@@ -475,6 +499,11 @@ async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
                 ) as carrier:
                     severs.append(carrier.close)
                     yield carrier
+            elif kind == "tunnel":
+                link = await anyio.connect_unix(path)
+                async with tunnel.dialing(link) as mux:
+                    severs.append(link.aclose)
+                    yield mux
             else:
                 async with Mux.over(await anyio.connect_unix(path), Side.DIALER) as mux:
                     severs.append(mux._link.aclose)

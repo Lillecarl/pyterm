@@ -8,7 +8,9 @@ balancer sees one long bidirectional call, and the session's heartbeat keeps
 it from going idle.
 
 nginx still needs `client_max_body_size 0`, which is 1 MiB per call by
-default, and read, send and body timeouts longer than the heartbeat.
+default. Its read, send and body timeouts reset a call quiet for 60 s by
+default, well over the session's 5 s heartbeat; a heartbeat over them costs
+a redial each time (`test_the_heartbeat_keeps_a_tunnel_through_nginx_open`).
 """
 
 from __future__ import annotations
