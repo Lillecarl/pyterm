@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import functools
 import itertools
 import os
@@ -14,9 +15,13 @@ from typing import Literal, get_args
 import anyio
 import anyio.abc
 import pytest
+from aioquic.quic.configuration import QuicConfiguration
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from ssh_servers import SSHD, Connect, an_asyncssh_server, an_openssh_server
 
-from pywire import edge, ssh, tunnel, websocket
+from pywire import edge, ssh, tunnel, websocket, webtransport
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
@@ -387,6 +392,71 @@ def an_edge_network(down: MessageKind, proxied: bool) -> Network:
     return make
 
 
+@functools.cache
+def a_certificate() -> tuple[x509.Certificate, ec.EllipticCurvePrivateKey]:
+    """A self-signed certificate for localhost, which the test's clients trust."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
+    now = datetime.datetime.now(datetime.UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(hours=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    return certificate, key
+
+
+def quic_client() -> QuicConfiguration:
+    certificate, _ = a_certificate()
+    return QuicConfiguration(server_name="localhost", cadata=certificate.public_bytes(serialization.Encoding.PEM))
+
+
+def quic_server() -> QuicConfiguration:
+    certificate, key = a_certificate()
+    return QuicConfiguration(is_client=False, certificate=certificate, private_key=key)
+
+
+@asynccontextmanager
+async def a_webtransport_server(
+    settings: webtransport.Settings | None = None,
+) -> AsyncIterator[tuple[webtransport.TransportServer, int]]:
+    """A server on a UDP port of 127.0.0.1, and the port."""
+    socket = await anyio.create_udp_socket(local_host="127.0.0.1")
+    port = socket.extra(anyio.abc.SocketAttribute.local_port)
+    async with webtransport.TransportServer.serving(socket, quic_server(), settings) as server:
+        yield server, port
+
+
+@asynccontextmanager
+async def _a_webtransport_network(serve: Serve) -> AsyncIterator[Dial]:
+    """Each dial is a QUIC connection on 127.0.0.1 with one WebTransport session. A sever aborts the connection."""
+    async with a_webtransport_server() as (server, port), anyio.create_task_group() as tasks:
+
+        async def run(arrival: AbstractAsyncContextManager[webtransport.Transport]) -> None:
+            async with arrival as transport:
+                await serve(transport, transport.abort)
+
+        async def arrivals() -> None:
+            while True:
+                tasks.start_soon(run, await server.accept())
+
+        tasks.start_soon(arrivals)
+
+        @asynccontextmanager
+        async def dial() -> AsyncIterator[Dialed]:
+            async with webtransport.dialing("127.0.0.1", port, quic_client()) as transport:
+                yield Dialed(transport, transport.abort)
+
+        yield dial
+        tasks.cancel_scope.cancel()
+
+
 CARRIERS: dict[str, Network] = {
     **{f"mux-{link}": _a_mux_network(link) for link in LINKS},
     **{
@@ -403,6 +473,7 @@ CARRIERS: dict[str, Network] = {
     "ssh-asyncssh": _an_ssh_network(an_asyncssh_server),
     "ssh-openssh": _an_ssh_network(_an_openssh_server),
     "ssh-relay": _an_ssh_network(a_closed_openssh_server),
+    "webtransport-udp": _a_webtransport_network,
 }
 
 
