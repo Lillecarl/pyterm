@@ -194,6 +194,8 @@ class Mux:
         self._idle = False
         """The writer has sent everything `h2` holds. Only `_wake` and the writer change it."""
         self._flushed = Signal()
+        self._writing = True
+        """The writer task runs. Once it ends, nothing drains."""
         self._room = Signal()
         """Fires when the peer may take another stream: one closed, or its limit rose."""
         self._accept_send, self._accept_receive = anyio.create_memory_object_stream[MuxStream](settings.pending_opens)
@@ -312,7 +314,8 @@ class Mux:
 
     async def _drain(self) -> None:
         self._wake()
-        while self._failure is None and (self._sending or not self._idle):
+        # A cancellation from outside can end the writer mid-drain: its tasks are not shielded.
+        while self._writing and self._failure is None and (self._sending or not self._idle):
             await self._flushed.wait()
 
     def _serialize(self) -> None:
@@ -358,6 +361,9 @@ class Mux:
             self._fail(exc)
             with anyio.CancelScope(shield=True):
                 await self._link.aclose()
+        finally:
+            self._writing = False
+            self._flushed.fire()
 
     async def _read(self) -> None:
         try:
