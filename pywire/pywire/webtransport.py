@@ -668,6 +668,10 @@ async def dialing(
             refused = exc
             await transport._finish(abandoned=True)
             tasks.cancel_scope.cancel()
+        except BaseException:
+            # A cancelled dial still tells the server, which would otherwise wait out its idle timeout.
+            await transport._finish(abandoned=True)
+            raise
         else:
             try:
                 async with transport._held():
