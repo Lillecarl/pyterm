@@ -17,6 +17,7 @@ import zmq
 
 from .asock import AnyioSocket
 from .lanes import DELIVERY_OF, HIGH_WATER_OF, LANE_OF, Delivery, Kind, Lane
+from .watch import WATCHED
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -43,6 +44,10 @@ class Link:
     """
     One end of a link. `lane_of` says which lane each kind goes on; a
     test gives every kind one lane to see what lanes are for.
+
+    `heartbeat` is the seconds between ZMTP pings on each lane. A lane
+    whose peer has not answered in three of them is dropped, which is how
+    a peer that stops without closing anything is found (`zmqlab.watch`).
     """
 
     def __init__(
@@ -51,9 +56,13 @@ class Link:
         base: Path,
         end: End,
         lane_of: Mapping[Kind, Lane] = LANE_OF,
+        heartbeat: float | None = None,
     ) -> None:
         self.lane_of = dict(lane_of)
         self.sockets: dict[Lane, AnyioSocket] = {}
+        #: Each lane's monitor, attached before the lane binds or dials:
+        #: one attached after misses the handshake (`zmqlab.watch`).
+        self.monitors: dict[Lane, AnyioSocket] = {}
         for lane in sorted(set(self.lane_of.values())):
             socket = context.socket(zmq.DEALER)
             socket.setsockopt(zmq.LINGER, 0)
@@ -61,6 +70,10 @@ class Link:
             socket.setsockopt(zmq.RCVHWM, HIGH_WATER_OF[lane])
             if DELIVERY_OF[lane] is Delivery.LATEST:
                 socket.setsockopt(zmq.CONFLATE, 1)
+            if heartbeat is not None:
+                socket.setsockopt(zmq.HEARTBEAT_IVL, round(heartbeat * 1000))
+                socket.setsockopt(zmq.HEARTBEAT_TIMEOUT, round(heartbeat * 3000))
+            self.monitors[lane] = AnyioSocket(socket.get_monitor_socket(WATCHED))
             if end is End.BINDS:
                 socket.bind(endpoint(base, lane))
             else:
@@ -89,5 +102,5 @@ class Link:
         return Kind(kind.decode()), payload
 
     def close(self) -> None:
-        for socket in self.sockets.values():
+        for socket in [*self.monitors.values(), *self.sockets.values()]:
             socket.close()
