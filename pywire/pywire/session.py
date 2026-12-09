@@ -348,6 +348,11 @@ class Session:
             self._check()
             await self._changed.wait()
 
+    async def _wait_for_return(self) -> None:
+        """Until a run is on, or the session failed."""
+        while self._carrier is None and self._failure is None:
+            await self._changed.wait()
+
     def _check(self) -> None:
         if self._failure is not None:
             raise self._failure
@@ -533,12 +538,29 @@ class Session:
 
 
 class SessionServer:
-    """The listener's side: each carrier that arrives starts a session or resumes one."""
+    """The listener's side: each carrier that arrives starts a session or resumes one.
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    A session whose dialer stays away for `Settings.linger` is lost and forgotten.
+    """
+
+    def __init__(self, tasks: anyio.abc.TaskGroup, settings: Settings | None = None) -> None:
         self.settings = settings or Settings()
         self.sessions: dict[str, Session] = {}
+        self._tasks = tasks
         self._accept_send, self._accept_receive = anyio.create_memory_object_stream[Session](64)
+
+    @classmethod
+    @asynccontextmanager
+    async def running(cls, settings: Settings | None = None) -> AsyncIterator[SessionServer]:
+        """A server whose sessions expire while the block runs. On exit every session is lost."""
+        async with anyio.create_task_group() as tasks:
+            server = cls(tasks, settings)
+            try:
+                yield server
+            finally:
+                for session in server.sessions.values():
+                    session._fail(SessionLost("the server closed"))
+                tasks.cancel_scope.cancel()
 
     async def accept(self) -> Session:
         return await self._accept_receive.receive()
@@ -571,4 +593,16 @@ class SessionServer:
             if session is None:
                 session = self.sessions[hello.session] = Session(hello.session, dialer=False, settings=self.settings)
                 await self._accept_send.send(session)
-            await session._take(carrier, control, reader, hello)
+            try:
+                await session._take(carrier, control, reader, hello)
+            finally:
+                self._tasks.start_soon(self._expire, session)
+
+    async def _expire(self, session: Session) -> None:
+        """Lose *session* if no carrier brings its dialer back within the linger."""
+        with anyio.move_on_after(self.settings.linger):
+            await session._wait_for_return()
+            return
+        session._fail(SessionLost("the dialer stayed away for %g seconds" % (self.settings.linger,)))
+        if self.sessions.get(session.ident) is session:
+            del self.sessions[session.ident]

@@ -5,8 +5,8 @@ from __future__ import annotations
 import itertools
 import random
 import tempfile
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 
 import anyio
@@ -36,14 +36,13 @@ class Sessions:
 @asynccontextmanager
 async def a_session_over(carrier: str, settings: Settings | None = None) -> AsyncIterator[Sessions]:
     """A session over one kind of carrier, which the dialer dials anew after each loss."""
-    server = SessionServer(settings)
     severs: dict[str, list[Sever]] = {"dialer": [], "listener": []}
 
     async def serve(listener: Carrier, sever: Sever) -> None:
         severs["listener"].append(sever)
         await server.serve(listener)
 
-    async with CARRIERS[carrier](serve) as dial:
+    async with SessionServer.running(settings) as server, CARRIERS[carrier](serve) as dial:
 
         @asynccontextmanager
         async def redial() -> AsyncIterator[Carrier]:
@@ -243,26 +242,64 @@ async def test_a_long_healthy_carrier_does_not_count_against_the_linger() -> Non
 @asynccontextmanager
 async def a_session_over_faults(settings: Settings) -> AsyncIterator[tuple[Sessions, list[Faults]]]:
     """A session over inproc links, each with its faults, newest last."""
-    server = SessionServer(settings)
     links: list[Faults] = []
+    async with SessionServer.running(settings) as server, anyio.create_task_group() as tasks:
+        async with Session.dialing(inproc_redial(server, tasks, links), settings) as dialer:
+            yield Sessions(dialer, await server.accept(), server, {}), links
+        tasks.cancel_scope.cancel()
+
+
+def inproc_redial(
+    server: SessionServer, tasks: anyio.abc.TaskGroup, links: list[Faults]
+) -> Callable[[], AbstractAsyncContextManager[Carrier]]:
+    """Each dial is a fresh inproc link to *server*; its faults go on *links*."""
 
     async def serve(far: anyio.abc.ByteStream) -> None:
         async with Mux.over(far, Side.LISTENER) as mux:
             await server.serve(mux)
 
-    async with anyio.create_task_group() as tasks:
+    @asynccontextmanager
+    async def redial() -> AsyncIterator[Carrier]:
+        near, far, faults = pipe()
+        links.append(faults)
+        tasks.start_soon(serve, far)
+        async with Mux.over(near, Side.DIALER) as mux:
+            yield mux
 
-        @asynccontextmanager
-        async def redial() -> AsyncIterator[Carrier]:
-            near, far, faults = pipe()
-            links.append(faults)
-            tasks.start_soon(serve, far)
-            async with Mux.over(near, Side.DIALER) as mux:
-                yield mux
+    return redial
 
-        async with Session.dialing(redial, settings) as dialer:
-            yield Sessions(dialer, await server.accept(), server, {}), links
-        tasks.cancel_scope.cancel()
+
+async def test_a_session_whose_dialer_stays_away_expires() -> None:
+    settings = Settings(linger=0.3)
+    with anyio.fail_after(5):
+        async with SessionServer.running(settings) as server, anyio.create_task_group() as tasks:
+            async with Session.dialing(inproc_redial(server, tasks, []), settings) as dialer:
+                near = await dialer.open("c")
+                await near.send(b"x")
+                far = await (await server.accept()).accept()
+                assert await far.receive() == b"x"
+            with pytest.raises(SessionLost, match="stayed away"):
+                await far.receive()
+            assert not server.sessions
+            tasks.cancel_scope.cancel()
+
+
+async def test_a_session_whose_dialer_returns_in_time_lives_on() -> None:
+    """Cuts closer together than the linger, and longer in total, do not expire it."""
+    settings = Settings(linger=0.3)
+    with anyio.fail_after(5):
+        async with a_session_over_faults(settings) as (sessions, links):
+            near = await sessions.dialer.open("c")
+            await near.send(b"0")
+            far = await sessions.listener.accept()
+            for number in range(1, 5):
+                assert await far.receive() == b"%d" % (number - 1,)
+                links[-1].cut()
+                await anyio.sleep(0.15)
+                await near.send(b"%d" % (number,))
+            assert await far.receive() == b"4"
+            assert sessions.listener.failure is None
+            assert sessions.server.sessions == {sessions.listener.ident: sessions.listener}
 
 
 async def test_a_carrier_gone_silent_is_replaced() -> None:
@@ -370,7 +407,6 @@ async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
     """A server that takes carriers from a listener carries a session across a lost one, and ends with the listener."""
     with anyio.fail_after(10), tempfile.TemporaryDirectory() as where:
         path, names = f"{where}/listener", itertools.count()
-        server = SessionServer()
         severs: list[Sever] = []
 
         @asynccontextmanager
@@ -397,7 +433,7 @@ async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
                     severs.append(mux._link.aclose)
                     yield mux
 
-        async with anyio.create_task_group() as tasks:
+        async with SessionServer.running() as server, anyio.create_task_group() as tasks:
             async with arrivals() as listener:
                 tasks.start_soon(server.serve_all, listener)
                 async with Session.dialing(redial) as dialer:
