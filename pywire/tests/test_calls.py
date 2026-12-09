@@ -51,6 +51,11 @@ async def test_header_credit_comes_back_on_every_stream() -> None:
                     await near.aclose()
                     await far.aclose()
             await still_works(dialer, listener)
+            assert (dialer._lanes, listener._lanes) == ({}, {})
+            for side in (dialer, listener):
+                assert len(side._quic._streams) < 20, "QUIC keeps the state of closed lanes"
+                assert len(side._h3._stream) < 20, "HTTP/3 keeps the state of closed calls"
+                assert len(side._written) < 20
 
 
 async def test_more_lanes_than_the_peer_allows_at_once_wait_their_turn() -> None:
@@ -99,7 +104,7 @@ async def test_a_failed_grpc_status_breaks_the_lane_after_its_data() -> None:
             far = await listener.accept()
             assert await far.receive() == b"x"
             await far.send(b"last words")
-            await anyio.sleep(0.1)
+            await listener._drain()
             listener._h3.send_headers(
                 far.ident, [(b"grpc-status", b"13"), (b"grpc-message", b"it%20broke")], end_stream=True
             )
@@ -139,6 +144,31 @@ async def test_a_call_that_is_not_a_lane_gets_its_credit_back() -> None:
             assert listener.refused == 1
             assert (await listener.accept()).label == "held"
             await still_works(dialer, listener)
+
+
+async def test_a_goaway_ends_the_carrier() -> None:
+    """A balancer sends GOAWAY when it reloads. The carrier ends, and the session above redials."""
+    with anyio.fail_after(5):
+        async with a_connection() as (dialer, listener):
+            listener._h3.send_goaway()
+            listener._wake()
+            with pytest.raises(anyio.BrokenResourceError, match="going away"):
+                await dialer.accept()
+            with pytest.raises(anyio.BrokenResourceError):
+                await dialer.open("late")
+
+
+async def test_a_listener_waiting_for_a_spare_learns_of_the_end() -> None:
+    with anyio.fail_after(5):
+        async with a_connection(Settings(spares=0)) as (_, listener), anyio.create_task_group() as tasks:
+
+            async def waits() -> None:
+                with pytest.raises(anyio.BrokenResourceError):
+                    await listener.open("never")
+
+            tasks.start_soon(waits)
+            await anyio.wait_all_tasks_blocked()
+            await listener.abort()
 
 
 async def test_a_full_server_closes_the_connection() -> None:

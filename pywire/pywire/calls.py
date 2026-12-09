@@ -24,7 +24,7 @@ from urllib.parse import unquote
 import anyio
 import anyio.lowlevel
 from aioquic.h3.connection import ErrorCode
-from aioquic.h3.events import DataReceived, H3Event, HeadersReceived
+from aioquic.h3.events import DataReceived, GoAwayReceived, H3Event, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import HandshakeCompleted, QuicEvent
@@ -146,6 +146,10 @@ class Calls(quic.Connection):
                     self._quic.consume_stream_data(ident, len(data))
                 if ended:
                     self._ended(ident)
+            case GoAwayReceived():
+                # As the HTTP/2 mux does: the carrier ends, and the session above redials.
+                self._quic.close(error_code=ErrorCode.H3_NO_ERROR)
+                self._fail(anyio.BrokenResourceError("the peer is going away"))
             case _:
                 pass
 
