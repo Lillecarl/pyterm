@@ -1,14 +1,22 @@
 """Many byte streams over one, on HTTP/2, for a transport with no streams of its own.
 
 `h2` does the framing, flow control, pings and resets; this module drives it
-with anyio. A stream open is a request whose `:path` is the stream's label,
-answered at once with status 200.
+with anyio. Each stream is a gRPC call, so a gRPC load balancer or proxy
+passes it: a POST with `te: trailers` and `content-type: application/grpc`,
+answered at once with status 200, and ended by the server with a
+`grpc-status` trailer. A lane the dialer opens is a call whose `:path` is
+`/` and the label.
+
+Only the dialer opens streams, because a proxy passes only the ones its
+client opens. The dialer keeps a few spare calls to `SPARE_PATH` open, and
+the listener opens a lane by answering one with the label in `LABEL_HEADER`.
+A peer that answers a spare without a label, such as a plain gRPC server,
+gets no more spares.
 
 Two choices differ from a web server:
 
-- Both sides open streams: the dialer on odd ids, the listener on even ids.
-  RFC 9113 lets only the client open one; `h2` accepts both, so this holds
-  between two of these muxes, not through an HTTP/2 proxy.
+- A lane carries bytes both ways for as long as either side wants, like a
+  gRPC bidirectional stream.
 - The connection window is credited as bytes arrive and each stream's window
   as its reader consumes them. HTTP/2's connection window would otherwise let
   one stream nobody reads stop every other one. Memory stays bounded by the
@@ -30,6 +38,7 @@ from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Final
+from urllib.parse import quote, unquote
 
 import anyio
 import anyio.abc
@@ -52,15 +61,38 @@ MAX_WINDOW: Final = 2**31 - 1
 DEFAULT_WINDOW: Final = 65535
 """The window HTTP/2 starts every connection and stream with."""
 
-OPEN_METHOD: Final = b"POST"
-OPENED: Final = [(b":status", b"200")]
+CONTENT_TYPE: Final = (b"content-type", b"application/grpc")
+OPENED: Final = [(b":status", b"200"), CONTENT_TYPE]
+FINISHED: Final = [(b"grpc-status", b"0")]
+SPARE_PATH: Final = b"/pywire.Mux/Spare"
+LABEL_HEADER: Final = b"pywire-label"
+
+
+def _request(path: bytes) -> list[tuple[bytes, bytes]]:
+    return [
+        (b":method", b"POST"),
+        (b":scheme", b"http"),
+        (b":authority", b"pywire"),
+        (b":path", path),
+        (b"te", b"trailers"),
+        CONTENT_TYPE,
+    ]
+
+
+def _encode_label(label: str) -> bytes:
+    """A label as a header value: percent-encoded, with `/` kept so a label can name a gRPC method."""
+    return quote(label, safe="/").encode()
+
+
+def _decode_label(value: bytes) -> str:
+    return unquote(value.decode("ascii", errors="replace"))
 
 
 class Side(enum.Enum):
     DIALER = 1
-    """The HTTP/2 client. Opens odd ids."""
+    """The HTTP/2 client. Opens every stream."""
     LISTENER = 2
-    """The HTTP/2 server. Opens even ids."""
+    """The HTTP/2 server. Opens a lane on a spare call."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +109,8 @@ class Settings:
     """Bytes of data the writer joins into one send on the link."""
     linger: float = 5.0
     """Seconds a closing mux waits for its queued bytes to reach the link."""
+    spares: int = 4
+    """Calls the dialer keeps open for the listener to open lanes on. The listener's `open` waits for one."""
 
 
 class MuxStream(Lane):
@@ -184,8 +218,16 @@ class Mux:
     def __init__(self, link: anyio.abc.ByteStream, side: Side, settings: Settings) -> None:
         self.settings = settings
         self.refused = 0
-        """Streams the peer opened that this side reset, for want of room."""
+        """Lanes the peer opened that this side reset, for want of room."""
         self._link = link
+        self._side = side
+        self._parked: set[int] = set()
+        """The dialer's spare calls that the listener has not answered."""
+        self._parking = side is Side.DIALER
+        """The dialer offers spares. Off once the peer answers one without a label."""
+        self._spares: deque[int] = deque()
+        """The listener's spare calls, oldest first."""
+        self._spare = Signal()
         config = h2.config.H2Configuration(client_side=side is Side.DIALER, header_encoding=None)
         self._h2 = h2.connection.H2Connection(config)
         self._streams: dict[int, MuxStream] = {}
@@ -217,6 +259,7 @@ class Mux:
             }
         )
         mux._h2.increment_flow_control_window(MAX_WINDOW - DEFAULT_WINDOW)
+        mux._park()
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(mux._read)
             tasks.start_soon(mux._write)
@@ -246,22 +289,43 @@ class Mux:
 
     async def open(self, label: str) -> MuxStream:
         await anyio.lowlevel.checkpoint()
+        if self._side is Side.LISTENER:
+            return await self._claim(label)
         while True:
             self._check()
             if self._h2.open_outbound_streams < self._h2.remote_settings.max_concurrent_streams:
                 break
             await self._room.wait()
         ident = self._h2.get_next_available_stream_id()
-        headers = [
-            (b":method", OPEN_METHOD),
-            (b":scheme", b"http"),
-            (b":authority", b"pywire"),
-            (b":path", b"/" + label.encode()),
-        ]
-        self._h2.send_headers(ident, headers)
+        self._h2.send_headers(ident, _request(b"/" + _encode_label(label)))
         stream = self._streams[ident] = MuxStream(self, ident, label)
         self._wake()
         return stream
+
+    async def _claim(self, label: str) -> MuxStream:
+        while True:
+            self._check()
+            if self._spares:
+                break
+            await self._spare.wait()
+        ident = self._spares.popleft()
+        self._h2.send_headers(ident, [*OPENED, (LABEL_HEADER, _encode_label(label))])
+        stream = self._streams[ident] = MuxStream(self, ident, label)
+        self._wake()
+        return stream
+
+    def _park(self) -> None:
+        """Open spare calls up to `Settings.spares`, leaving the dialer room for one lane of its own."""
+        while (
+            self._parking
+            and self._failure is None
+            and len(self._parked) < self.settings.spares
+            and self._h2.open_outbound_streams + 1 < self._h2.remote_settings.max_concurrent_streams
+        ):
+            ident = self._h2.get_next_available_stream_id()
+            self._h2.send_headers(ident, _request(SPARE_PATH))
+            self._parked.add(ident)
+            self._wake()
 
     async def accept(self) -> MuxStream:
         try:
@@ -311,6 +375,7 @@ class Mux:
         with contextlib.suppress(ValueError):
             self._sending.remove(stream)
         self._room.fire()
+        self._park()
 
     async def _drain(self) -> None:
         self._wake()
@@ -338,7 +403,10 @@ class Mux:
                 size += allowed
                 stream._changed.fire()
             if not stream._outbox and stream._eof_queued and not stream._eof_sent:
-                self._h2.end_stream(stream.ident)
+                if self._side is Side.DIALER:
+                    self._h2.end_stream(stream.ident)
+                else:
+                    self._h2.send_headers(stream.ident, FINISHED, end_stream=True)
                 stream._eof_sent = True
                 if stream._eof_received:
                     self._forget(stream)
@@ -382,6 +450,13 @@ class Mux:
         match event:
             case h2.events.RequestReceived(stream_id=ident, headers=headers):
                 self._opened(ident, dict(headers or []))
+            case h2.events.ResponseReceived(stream_id=ident, headers=headers) if ident in self._parked:
+                self._answered(ident, dict(headers or []))
+            case (
+                h2.events.ResponseReceived(stream_id=ident, headers=headers)
+                | h2.events.TrailersReceived(stream_id=ident, headers=headers)
+            ):
+                self._status(ident, dict(headers or []))
             case h2.events.DataReceived(stream_id=ident, data=data, flow_controlled_length=length):
                 if length:
                     self._h2.increment_flow_control_window(length)
@@ -393,13 +468,19 @@ class Mux:
                     if stream._eof_sent:
                         self._forget(stream)
             case h2.events.StreamReset(stream_id=ident, error_code=code):
+                self._parked.discard(ident)
+                with contextlib.suppress(ValueError):
+                    self._spares.remove(ident)
                 if (stream := self._streams.get(ident)) is not None:
                     self._forget(stream)
                     stream._break(anyio.BrokenResourceError(f"the peer reset stream {ident}: {code!r}"), discard=True)
             case h2.events.PingAckReceived(ping_data=nonce):
                 if (answered := self._pings.pop(bytes(nonce or b""), None)) is not None:
                     answered.set()
-            case h2.events.RemoteSettingsChanged() | h2.events.WindowUpdated():
+            case h2.events.RemoteSettingsChanged():
+                self._room.fire()
+                self._park()
+            case h2.events.WindowUpdated():
                 self._room.fire()
             case h2.events.ConnectionTerminated(error_code=code):
                 self._fail(anyio.BrokenResourceError(f"the peer closed the connection: {code!r}"))
@@ -408,17 +489,44 @@ class Mux:
 
     def _opened(self, ident: int, headers: dict[bytes, bytes]) -> None:
         path = headers.get(b":path", b"/")
-        stream = MuxStream(self, ident, path.removeprefix(b"/").decode(errors="replace"))
-        if len(self._streams) >= self.settings.max_streams:
-            self._refuse(ident)
+        if path == SPARE_PATH:
+            self._spares.append(ident)
+            self._spare.fire()
             return
+        if self._arrived(MuxStream(self, ident, _decode_label(path.removeprefix(b"/")))):
+            self._h2.send_headers(ident, OPENED)
+
+    def _status(self, ident: int, headers: dict[bytes, bytes]) -> None:
+        """A gRPC server ends a call that failed with a status other than 0, in trailers or in a trailers-only answer."""
+        status = headers.get(b"grpc-status")
+        if status is None or status == b"0" or (stream := self._streams.get(ident)) is None:
+            return
+        message = unquote(headers.get(b"grpc-message", b"").decode("ascii", errors="replace"))
+        stream._break(anyio.BrokenResourceError(f"grpc-status {status.decode()}: {message}"), discard=False)
+
+    def _answered(self, ident: int, headers: dict[bytes, bytes]) -> None:
+        """The listener answered a spare call: with a label it opened a lane; without one it knows no spares."""
+        self._parked.discard(ident)
+        label = headers.get(LABEL_HEADER)
+        if label is None:
+            self._parking = False
+            self._reset(ident, ErrorCodes.CANCEL)
+            return
+        self._arrived(MuxStream(self, ident, _decode_label(label)))
+        self._park()
+
+    def _arrived(self, stream: MuxStream) -> bool:
+        """Queue a lane the peer opened for `accept`, or refuse it for want of room."""
+        if len(self._streams) >= self.settings.max_streams:
+            self._refuse(stream.ident)
+            return False
         try:
             self._accept_send.send_nowait(stream)
         except anyio.WouldBlock:
-            self._refuse(ident)
-            return
-        self._streams[ident] = stream
-        self._h2.send_headers(ident, OPENED)
+            self._refuse(stream.ident)
+            return False
+        self._streams[stream.ident] = stream
+        return True
 
     def _refuse(self, ident: int) -> None:
         self.refused += 1
@@ -432,6 +540,9 @@ class Mux:
             stream._break(failure, discard=False)
         self._streams.clear()
         self._sending.clear()
+        self._parked.clear()
+        self._spares.clear()
+        self._spare.fire()
         self._accept_send.close()
         for answered in self._pings.values():
             answered.set()

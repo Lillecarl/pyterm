@@ -45,6 +45,27 @@ async def test_opens_past_the_pending_limit_are_refused(link: str) -> None:
             assert (await pair.listener.accept()).label == "s0"
 
 
+async def test_the_listener_opens_lanes_on_calls_the_dialer_opened(link: str) -> None:
+    """A proxy passes only streams its client opens, so every lane is on an odd id, past the spares too."""
+    with anyio.fail_after(5):
+        async with a_mux_pair(link, Settings(spares=2)) as pair:
+            opened = [await pair.listener.open(f"l{i}") for i in range(5)]
+            accepted = [await pair.dialer.accept() for _ in opened]
+            assert [lane.label for lane in accepted] == [lane.label for lane in opened]
+            assert all(lane.ident % 2 == 1 for lane in opened)
+            for far, near in zip(opened, accepted, strict=True):
+                await far.send(far.label.encode())
+                assert await near.receive() == far.label.encode()
+                await near.send(b"back")
+                assert await far.receive() == b"back"
+                await far.send_eof()
+                await near.send_eof()
+                with pytest.raises(anyio.EndOfStream):
+                    await near.receive()
+                with pytest.raises(anyio.EndOfStream):
+                    await far.receive()
+
+
 async def test_a_cut_link_breaks_every_stream_open_and_accept() -> None:
     with anyio.fail_after(5):
         async with a_mux_pair("inproc") as pair:

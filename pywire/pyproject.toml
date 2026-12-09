@@ -11,7 +11,7 @@ dependencies = ["anyio", "h2", "msgspec"]
 
 [project.optional-dependencies]
 ssh = ["asyncssh"]
-test = ["pytest", "asyncssh"]
+test = ["pytest", "asyncssh", "grpcio"]
 
 [build-system]
 requires = ["hatchling"]
