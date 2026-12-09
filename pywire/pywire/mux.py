@@ -41,6 +41,7 @@ import h2.exceptions
 import h2.settings
 from h2.errors import ErrorCodes
 
+from pywire.carrier import Lane
 from pywire.signal import Signal
 
 LINK_ERRORS: Final = (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError, OSError)
@@ -78,8 +79,8 @@ class Settings:
     """Seconds a closing mux waits for its queued bytes to reach the link."""
 
 
-class MuxStream(anyio.abc.ByteStream):
-    """One stream of a `Mux`. `label` is what the opener named it."""
+class MuxStream(Lane):
+    """One stream of a `Mux`."""
 
     def __init__(self, mux: Mux, ident: int, label: str) -> None:
         self.mux = mux

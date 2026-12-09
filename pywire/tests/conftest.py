@@ -1,24 +1,33 @@
 from __future__ import annotations
 
 import socket
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 
 import anyio
 import anyio.abc
 import pytest
 
+from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
 
 
 @dataclass(frozen=True, slots=True)
-class Pair:
+class MuxPair:
     dialer: Mux
     listener: Mux
     faults: Faults | None
     """Only the inproc link takes faults."""
+
+
+@dataclass(frozen=True, slots=True)
+class Pair:
+    dialer: Carrier
+    listener: Carrier
+    sever: Callable[[], Awaitable[None]]
+    """Drop the dialer's link without a goodbye."""
 
 
 async def _inproc() -> tuple[anyio.abc.ByteStream, anyio.abc.ByteStream, Faults | None]:
@@ -46,16 +55,39 @@ LINKS = {"inproc": _inproc, "unix": _unix, "tcp": _tcp}
 
 
 @asynccontextmanager
-async def a_pair(link: str, settings: Settings | None = None) -> AsyncIterator[Pair]:
+async def a_mux_pair(link: str, settings: Settings | None = None) -> AsyncIterator[MuxPair]:
     near, far, faults = await LINKS[link]()
     async with AsyncExitStack() as stack:
         dialer = await stack.enter_async_context(Mux.over(near, Side.DIALER, settings))
         listener = await stack.enter_async_context(Mux.over(far, Side.LISTENER, settings))
-        yield Pair(dialer, listener, faults)
+        yield MuxPair(dialer, listener, faults)
+
+
+def _a_mux_carrier(link: str) -> Callable[[], AbstractAsyncContextManager[Pair]]:
+    @asynccontextmanager
+    async def make() -> AsyncIterator[Pair]:
+        async with a_mux_pair(link) as pair:
+            yield Pair(pair.dialer, pair.listener, pair.dialer._link.aclose)
+
+    return make
+
+
+CARRIERS: dict[str, Callable[[], AbstractAsyncContextManager[Pair]]] = {
+    f"mux-{link}": _a_mux_carrier(link) for link in LINKS
+}
 
 
 @pytest.fixture(params=list(LINKS))
 def link(request: pytest.FixtureRequest) -> str:
+    return request.param
+
+
+def a_pair(carrier: str) -> AbstractAsyncContextManager[Pair]:
+    return CARRIERS[carrier]()
+
+
+@pytest.fixture(params=list(CARRIERS))
+def carrier(request: pytest.FixtureRequest) -> str:
     return request.param
 
 
