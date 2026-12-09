@@ -244,9 +244,10 @@ class Transport(quic.Connection):
             lane._ended()
 
     def _deadline(self) -> float:
-        return next((greeting.deadline for greeting in self._greetings.values()), math.inf)
+        return min(super()._deadline(), next((greeting.deadline for greeting in self._greetings.values()), math.inf))
 
     def _expire(self, now: float) -> None:
+        super()._expire(now)
         for ident, greeting in list(self._greetings.items()):
             if greeting.deadline > now:
                 return

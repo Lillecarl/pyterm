@@ -65,7 +65,7 @@ class Settings:
     linger: float = 5.0
     """Seconds a closing carrier waits for its queued bytes to leave."""
     handshake_timeout: float = 10.0
-    """Seconds a dialer waits for the carrier to open."""
+    """Seconds a dialer waits for the carrier to open, and a server for a client to open one."""
     connections: int = 1024
     """Carriers a server holds at once, open or opening. It drops the first datagram of any more."""
     keepalive: float = 15.0
@@ -199,6 +199,7 @@ class Connection:
         """The connection ids the server routes to this connection."""
         self._opened = anyio.Event()
         """The carrier is open, or the connection failed first."""
+        self._born = anyio.current_time()
         self._lanes: dict[int, QuicLane] = {}
         self._written: set[int] = set()
         """Streams given data that QUIC may still hold unsent."""
@@ -283,11 +284,16 @@ class Connection:
     # What a subclass says.
 
     def _deadline(self) -> float:
-        """When the subclass next has timed work: the writer calls `_expire` then."""
+        """When the connection next has timed work: the writer calls `_expire` then. A subclass adds its own."""
+        if self._server is not None and not self._opened.is_set():
+            return self._born + self.settings.handshake_timeout
         return math.inf
 
     def _expire(self, now: float) -> None:
-        pass
+        if Connection._deadline(self) <= now:
+            # A half-open connection would hold its place at the server until QUIC's idle timeout.
+            self._quic.close(error_code=ErrorCode.H3_NO_ERROR, reason_phrase="the carrier did not open in time")
+            self._fail(anyio.BrokenResourceError("the carrier did not open in time"))
 
     async def _start(self, authority: str) -> None:
         """Open the carrier on a dialer's connection, whose handshake has begun."""

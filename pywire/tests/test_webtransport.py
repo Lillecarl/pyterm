@@ -13,7 +13,7 @@ import msgspec
 import pytest
 from conftest import a_webtransport_server, quic_client
 
-from pywire import webtransport
+from pywire import quic, webtransport
 from pywire.framing import frame
 from pywire.quic import QuicLane
 from pywire.webtransport import Greeting, Settings, Transport
@@ -40,6 +40,14 @@ def a_raw_stream(transport: Transport, first: bytes, *, unidirectional: bool = F
     lane = transport._lanes[ident] = QuicLane(transport, ident, "raw")
     transport._wake()
     return lane
+
+
+class Silent(Transport):
+    """A dialer that completes QUIC's handshake and never asks for a session."""
+
+    async def _start(self, authority: str) -> None:
+        await self._opened.wait()
+        self._check()
 
 
 async def still_works(dialer: Transport, listener: Transport) -> None:
@@ -237,6 +245,20 @@ async def test_a_server_at_its_connection_limit_drops_new_ones() -> None:
             ):
                 await still_works(dialer, listener)
             assert len(server._connections) <= 1
+
+
+async def test_a_server_closes_a_connection_that_never_opens_a_carrier() -> None:
+    """A half-open connection would hold one of the server's places until QUIC's idle timeout."""
+    with anyio.fail_after(5):
+        async with a_webtransport_server(Settings(connections=1, handshake_timeout=0.3)) as (server, port):
+            with pytest.raises(anyio.BrokenResourceError):
+                async with quic.dialing(Silent, "127.0.0.1", port, quic_client()):
+                    pass
+            async with (
+                webtransport.dialing("127.0.0.1", port, quic_client()) as dialer,
+                await server.accept() as listener,
+            ):
+                await still_works(dialer, listener)
 
 
 async def test_a_dial_to_nothing_fails() -> None:
