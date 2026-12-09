@@ -240,10 +240,12 @@ async def test_a_long_healthy_carrier_does_not_count_against_the_linger() -> Non
 
 
 @asynccontextmanager
-async def a_session_over_faults(settings: Settings) -> AsyncIterator[tuple[Sessions, list[Faults]]]:
+async def a_session_over_faults(
+    settings: Settings, listener_settings: Settings | None = None
+) -> AsyncIterator[tuple[Sessions, list[Faults]]]:
     """A session over inproc links, each with its faults, newest last."""
     links: list[Faults] = []
-    async with SessionServer.running(settings) as server, anyio.create_task_group() as tasks:
+    async with SessionServer.running(listener_settings or settings) as server, anyio.create_task_group() as tasks:
         async with Session.dialing(inproc_redial(server, tasks, links), settings) as dialer:
             yield Sessions(dialer, await server.accept(), server, {}), links
         tasks.cancel_scope.cancel()
@@ -359,10 +361,15 @@ async def test_a_carrier_gone_silent_is_replaced() -> None:
             assert isinstance(sessions.dialer.last_failure, TimeoutError)
 
 
-async def test_an_idle_healthy_carrier_outlives_many_heartbeats() -> None:
-    settings = Settings(heartbeat=0.02, heartbeat_timeout=0.1)
+@pytest.mark.parametrize(
+    "listener_heartbeat",
+    [pytest.param(None, id="same"), pytest.param(Settings(heartbeat=0.7, heartbeat_timeout=2.0), id="slower")],
+)
+async def test_an_idle_healthy_carrier_outlives_many_heartbeats(listener_heartbeat: Settings | None) -> None:
+    """Also when the listener pings at a pace slower than the dialer's own timeout."""
+    settings = Settings(heartbeat=0.02, heartbeat_timeout=0.5)
     with anyio.fail_after(5):
-        async with a_session_over_faults(settings) as (sessions, links):
+        async with a_session_over_faults(settings, listener_heartbeat) as (sessions, links):
             near = await sessions.dialer.open("c")
             await near.send(b"before")
             far = await sessions.listener.accept()

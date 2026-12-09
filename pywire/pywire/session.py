@@ -41,6 +41,8 @@ class Hello(msgspec.Struct, frozen=True, tag="hello"):
     session: str
     wanted: dict[str, int]
     """Per channel this side knows, the number of the next message it wants."""
+    heartbeat: float
+    """This side's `Settings.heartbeat`: the peer's silence timeout scales to it."""
     finished: list[str] = []
     """Channels this side has done with: both `End`s went through."""
     resumed: bool = False
@@ -125,6 +127,8 @@ class Settings:
     """Seconds of silence on the control lane after which a side sends `Ping`."""
     heartbeat_timeout: float = 20.0
     """Seconds without a word from the peer after which a carrier counts as lost.
+
+    A peer with a longer heartbeat gets a timeout in the same proportion to its own.
 
     A carrier can die without an error: a NAT drops its mapping, or a host
     vanishes. Then nothing fails a read, and only this notices.
@@ -426,7 +430,14 @@ class Session:
         return {key: channel.wanted for key, channel in self.channels.items()}
 
     def _hello(self, *, resumed: bool = False) -> bytes:
-        return frame(_encode(Hello(self.ident, self._wanted(), sorted(self._finished), resumed)))
+        return frame(
+            _encode(Hello(self.ident, self._wanted(), self.settings.heartbeat, sorted(self._finished), resumed))
+        )
+
+    def _silence_timeout(self, peer_heartbeat: float) -> float:
+        """Seconds without a word from a peer that pings every *peer_heartbeat* seconds."""
+        settings = self.settings
+        return max(settings.heartbeat_timeout, peer_heartbeat * settings.heartbeat_timeout / settings.heartbeat)
 
     async def _dial(self, redial: Callable[[], AbstractAsyncContextManager[Carrier]]) -> None:
         delay = self.settings.redial_delay
@@ -482,7 +493,7 @@ class Session:
                     else:
                         await channel._acked(wanted.get(channel.key, 0))
                 async with anyio.create_task_group() as tasks:
-                    tasks.start_soon(self._guarded, self._read_control, reader)
+                    tasks.start_soon(self._guarded, self._read_control, reader, self._silence_timeout(peer.heartbeat))
                     tasks.start_soon(self._guarded, self._write_control, control)
                     tasks.start_soon(self._guarded, self._accept_lanes, carrier, wanted)
                     self._carrier, self._run_tasks = carrier, tasks
@@ -503,8 +514,7 @@ class Session:
                     await control.aclose()
                 self._run_done.set()
 
-    async def _read_control(self, reader: BufferedByteReceiveStream) -> None:
-        timeout = self.settings.heartbeat_timeout
+    async def _read_control(self, reader: BufferedByteReceiveStream, timeout: float) -> None:
         with anyio.CancelScope() as silence:
             while True:
                 silence.deadline = anyio.current_time() + timeout
