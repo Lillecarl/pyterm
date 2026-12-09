@@ -601,6 +601,7 @@ class SessionServer:
         self.settings = settings or Settings()
         self.sessions: dict[str, Session] = {}
         self._tasks = tasks
+        self._closed = False
         self._accept_send, self._accept_receive = anyio.create_memory_object_stream[Session](64)
 
     @classmethod
@@ -612,6 +613,7 @@ class SessionServer:
             try:
                 yield server
             finally:
+                server._closed = True
                 for session in server.sessions.values():
                     session._fail(SessionLost("the server closed"))
                 tasks.cancel_scope.cancel()
@@ -650,7 +652,8 @@ class SessionServer:
             try:
                 await session._take(carrier, control, reader, hello)
             finally:
-                self._tasks.start_soon(self._expire, session)
+                if not self._closed:
+                    self._tasks.start_soon(self._expire, session)
 
     async def _expire(self, session: Session) -> None:
         """Forget *session* once it failed; fail it if no carrier brings its dialer back within the linger."""
