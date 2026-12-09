@@ -11,7 +11,7 @@ import contextlib
 import grp
 import os
 import pwd
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Final
 
 import anyio
@@ -85,8 +85,11 @@ async def _a_free_port() -> int:
 
 
 @contextlib.asynccontextmanager
-async def an_openssh_server(where: anyio.Path) -> AsyncIterator[Connect]:
-    """A real sshd on loopback with OpenSSH's defaults, and what connects to it with the one key it trusts."""
+async def an_openssh_server(where: anyio.Path, config: Sequence[str] = ()) -> AsyncIterator[Connect]:
+    """A real sshd on loopback with OpenSSH's defaults, and what connects to it with the one key it trusts.
+
+    `config` holds sshd_config lines that depart from the defaults.
+    """
     keys = {name: where / name for name in ("host_key", "client_key")}
     for path in keys.values():
         key = asyncssh.generate_private_key("ssh-ed25519")
@@ -108,6 +111,7 @@ async def an_openssh_server(where: anyio.Path) -> AsyncIterator[Connect]:
                 "PasswordAuthentication no",
                 "KbdInteractiveAuthentication no",
                 "LogLevel DEBUG1",
+                *config,
                 "",
             ]
         )

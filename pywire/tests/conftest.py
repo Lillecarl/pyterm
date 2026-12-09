@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import socket
+import sys
 import tempfile
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 
@@ -15,7 +16,7 @@ from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
 from pywire.sockets import Sockets
-from pywire.ssh import UnixListenerOverSSH, UnixPathOverSSH
+from pywire.ssh import RelayOverSSH, UnixListenerOverSSH, UnixPathOverSSH
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,12 +89,37 @@ async def _a_sockets_pair() -> AsyncIterator[Pair]:
 
 
 @asynccontextmanager
-async def _an_openssh_server() -> AsyncIterator[Connect]:
+async def _an_openssh_server(config: Sequence[str] = ()) -> AsyncIterator[Connect]:
     if not SSHD:
         pytest.skip("PYWIRE_SSHD names no sshd; checks.pywire-unit sets it")
     with tempfile.TemporaryDirectory() as where:
-        async with an_openssh_server(anyio.Path(where)) as connect:
+        async with an_openssh_server(anyio.Path(where), config) as connect:
             yield connect
+
+
+def a_closed_openssh_server() -> AbstractAsyncContextManager[Connect]:
+    """A real sshd that refuses every forward, and still runs a command."""
+    return _an_openssh_server(["DisableForwarding yes"])
+
+
+@asynccontextmanager
+async def _a_relay_carrier() -> AsyncIterator[Pair]:
+    """One exec channel runs `pywire.relay` to the listener's socket, and the mux goes over it."""
+    async with a_closed_openssh_server() as connect, connect() as connection:
+        with tempfile.TemporaryDirectory() as where:
+            path = f"{where}/listener"
+            async with await anyio.create_unix_listener(path) as unix:
+                link = await RelayOverSSH(connection, path, sys.executable).connect()
+                accepted = await unix.accept()
+            async with (
+                Mux.over(link, Side.DIALER) as dialer,
+                Mux.over(accepted, Side.LISTENER) as listener,
+            ):
+
+                async def sever() -> None:
+                    connection.abort()
+
+                yield Pair(dialer, listener, sever)
 
 
 def _an_ssh_carrier(
@@ -126,6 +152,7 @@ CARRIERS: dict[str, Callable[[], AbstractAsyncContextManager[Pair]]] = {
     "sockets-unix": _a_sockets_pair,
     "ssh-asyncssh": _an_ssh_carrier(an_asyncssh_server),
     "ssh-openssh": _an_ssh_carrier(_an_openssh_server),
+    "ssh-relay": _a_relay_carrier,
 }
 
 

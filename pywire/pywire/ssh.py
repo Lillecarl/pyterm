@@ -13,6 +13,7 @@ itself. `Sockets` does the rest; this module adapts asyncssh's streams.
 from __future__ import annotations
 
 import contextlib
+import shlex
 from collections.abc import Callable
 from typing import Any
 
@@ -21,7 +22,8 @@ import anyio.abc
 import anyio.lowlevel
 import asyncssh
 
-SSH_ERRORS = (asyncssh.Error, OSError)
+SSH_ERRORS = (asyncssh.Error, asyncssh.ChannelListenError, OSError)
+"""ChannelListenError, for a refused forward, derives from neither of the others."""
 
 
 class SSHStream(anyio.abc.ByteStream):
@@ -78,6 +80,26 @@ class UnixPathOverSSH(anyio.abc.ByteStreamConnectable):
         except SSH_ERRORS as exc:
             raise ConnectionRefusedError("no channel to %s: %s" % (self.path, exc)) from exc
         return SSHStream(reader, writer)
+
+
+class RelayOverSSH(anyio.abc.ByteStreamConnectable):
+    """A Unix socket on the far side, reached through the stdio of a command.
+
+    The fallback for a server that refuses forwarding (`DisableForwarding
+    yes`): one exec channel runs `pywire.relay`, which carries one connection
+    to the socket. Lanes then share that channel, so the mux goes over it.
+    """
+
+    def __init__(self, connection: asyncssh.SSHClientConnection, path: str, python: str = "python3") -> None:
+        self.connection = connection
+        self.command = shlex.join([python, "-m", "pywire.relay", path])
+
+    async def connect(self) -> SSHStream:
+        try:
+            process = await self.connection.create_process(self.command, encoding=None, stderr=asyncssh.DEVNULL)
+        except SSH_ERRORS as exc:
+            raise ConnectionRefusedError("no session for %s: %s" % (self.command, exc)) from exc
+        return SSHStream(process.stdout, process.stdin)
 
 
 class UnixListenerOverSSH(anyio.abc.Listener[anyio.abc.ByteStream]):
