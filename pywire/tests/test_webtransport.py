@@ -12,7 +12,9 @@ from contextlib import asynccontextmanager
 import anyio
 import msgspec
 import pytest
-from aioquic.quic.connection import NetworkAddress
+from aioquic.buffer import Buffer
+from aioquic.quic.connection import NetworkAddress, QuicConnection
+from aioquic.quic.packet import QuicPacketType, QuicProtocolVersion, pull_quic_header
 from conftest import a_webtransport_server, quic_client
 
 from pywire import quic, webtransport
@@ -296,6 +298,49 @@ async def test_a_clean_close_delivers_a_tail_that_was_lost() -> None:
                 assert dialer._unacknowledged()
                 dropping = False
     assert got == b"headtail"
+
+
+def an_initial() -> bytes:
+    """A client's first datagram, as a peer with a spoofed address would send it."""
+    client = QuicConnection(configuration=Transport.configured(quic_client(), Settings(), is_client=True))
+    client.connect(("127.0.0.1", 9), now=0.0)
+    # The ClientHello may take two datagrams; the first starts the connection.
+    return client.datagrams_to_send(now=0.0)[0][0]
+
+
+async def test_a_first_datagram_gets_a_retry_and_no_connection() -> None:
+    with anyio.fail_after(5):
+        async with a_webtransport_server() as (server, _):
+            reply = server._datagram(an_initial(), ("127.0.0.1", 9))
+            assert reply is not None
+            assert pull_quic_header(Buffer(data=reply), host_cid_length=8).packet_type == QuicPacketType.RETRY
+            assert not server._connections
+
+
+async def test_without_retry_a_first_datagram_opens_a_connection() -> None:
+    with anyio.fail_after(5):
+        async with a_webtransport_server(Settings(retry=False)) as (server, port):
+            assert server._datagram(an_initial(), ("127.0.0.1", 9)) is None
+            assert len(server._connections) == 1
+            async with (
+                webtransport.dialing("127.0.0.1", port, quic_client()) as dialer,
+                await server.accept() as listener,
+            ):
+                await still_works(dialer, listener)
+
+
+async def test_a_client_of_another_version_fails_at_once() -> None:
+    """The server names its versions, so the dial ends without waiting out the handshake timeout."""
+    with anyio.fail_after(2):
+        async with a_webtransport_server() as (server, port):
+            server._configuration = dataclasses.replace(
+                server._configuration, supported_versions=[QuicProtocolVersion.VERSION_1]
+            )
+            client = dataclasses.replace(quic_client(), supported_versions=[QuicProtocolVersion.VERSION_2])
+            with pytest.raises(anyio.BrokenResourceError):
+                async with webtransport.dialing("127.0.0.1", port, client, Settings(handshake_timeout=10)):
+                    pass
+            assert not server._connections
 
 
 async def test_a_dial_to_nothing_fails() -> None:

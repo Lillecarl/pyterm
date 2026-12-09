@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import math
+import os
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -41,7 +42,13 @@ from aioquic.quic.events import (
     StopSendingReceived,
     StreamReset,
 )
-from aioquic.quic.packet import QuicPacketType, pull_quic_header
+from aioquic.quic.packet import (
+    QuicPacketType,
+    encode_quic_retry,
+    encode_quic_version_negotiation,
+    pull_quic_header,
+)
+from aioquic.quic.retry import QuicRetryTokenHandler
 
 from pywire.carrier import Lane
 from pywire.mux import LINK_ERRORS
@@ -68,6 +75,8 @@ class Settings:
     """Seconds a dialer waits for the carrier to open, and a server for a client to open one."""
     connections: int = 1024
     """Carriers a server holds at once, open or opening. It drops the first datagram of any more."""
+    retry: bool = True
+    """A server keeps no state for a client until a Retry proved its address. Costs a round trip per connection."""
     keepalive: float = 15.0
     """Seconds of silence after which this side pings. QUIC closes a connection quiet for its `idle_timeout`."""
 
@@ -600,6 +609,7 @@ class Server[C: Connection]:
         self._routes: dict[bytes, Connection] = {}
         """Each connection by every connection id it answers to."""
         self._sending = anyio.Lock()
+        self._retry = QuicRetryTokenHandler() if settings.retry else None
         self._arrivals_send, self._arrivals_receive = anyio.create_memory_object_stream[C](settings.pending_opens)
 
     @classmethod
@@ -646,28 +656,69 @@ class Server[C: Connection]:
 
     async def _receive(self) -> None:
         async for data, addr in self._socket:
-            self._datagram(data, addr)
+            if (reply := self._datagram(data, addr)) is not None:
+                # An address that refuses a reply must not end the server.
+                with contextlib.suppress(OSError):
+                    await self._send(reply, addr)
 
-    def _datagram(self, data: bytes, addr: NetworkAddress) -> None:
-        """Hand a datagram to its connection, by its destination connection id, or start one for a client's first."""
+    def _datagram(self, data: bytes, addr: NetworkAddress) -> bytes | None:
+        """Hand a datagram to its connection, by its destination connection id, or start one for a client's first.
+
+        What the server answers without a connection: a Retry, or the versions it speaks.
+        """
         try:
             header = pull_quic_header(Buffer(data=data), host_cid_length=self._configuration.connection_id_length)
         except ValueError:
-            return
+            return None
+        versions = self._configuration.supported_versions
+        # A Version Negotiation packet has version 0: answering one would let two spoofed servers loop.
+        if (
+            header.packet_type != QuicPacketType.VERSION_NEGOTIATION
+            and header.version is not None
+            and header.version not in versions
+        ):
+            return encode_quic_version_negotiation(
+                source_cid=header.destination_cid, destination_cid=header.source_cid, supported_versions=versions
+            )
         connection = self._routes.get(header.destination_cid)
         if connection is None:
-            if (
-                header.packet_type != QuicPacketType.INITIAL
-                or len(data) < SMALLEST_MAX_DATAGRAM_SIZE
-                or header.version not in self._configuration.supported_versions
-            ):
-                return
+            if header.packet_type != QuicPacketType.INITIAL or len(data) < SMALLEST_MAX_DATAGRAM_SIZE:
+                return None
+            original = header.destination_cid
+            retry_source: bytes | None = None
+            if self._retry is not None:
+                if not header.token:
+                    source = os.urandom(8)
+                    return encode_quic_retry(
+                        version=header.version,
+                        source_cid=source,
+                        destination_cid=header.source_cid,
+                        original_destination_cid=header.destination_cid,
+                        retry_token=self._retry.create_token(
+                            address=addr,
+                            original_destination_connection_id=header.destination_cid,
+                            retry_source_connection_id=source,
+                            now=anyio.current_time(),
+                        ),
+                    )
+                try:
+                    original = self._retry.validate_token(
+                        address=addr,
+                        destination_cid=header.destination_cid,
+                        token=header.token,
+                        now=anyio.current_time(),
+                    )
+                except ValueError:
+                    # RFC 9000 section 8.1.3 lets a server drop it: the client's dial times out.
+                    return None
+                retry_source = header.destination_cid
             if len(self._connections) >= self.settings.connections:
                 self.dropped += 1
-                return
+                return None
             quic = QuicConnection(
                 configuration=self._configuration,
-                original_destination_connection_id=header.destination_cid,
+                original_destination_connection_id=original,
+                retry_source_connection_id=retry_source,
             )
             connection = self.connection(quic, self._send, self.settings, self)
             self._connections.add(connection)
@@ -675,3 +726,4 @@ class Server[C: Connection]:
             connection._route(quic.host_cid)
             self._tasks.start_soon(connection._write)
         connection._datagram(data, addr)
+        return None
