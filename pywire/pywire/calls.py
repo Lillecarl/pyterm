@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import ClassVar
 from urllib.parse import unquote
@@ -28,7 +29,7 @@ from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import HandshakeCompleted, QuicEvent
 
-from pywire import quic
+from pywire import mux, quic, tunnel
 from pywire.mux import FINISHED, LABEL_HEADER, OPENED, SPARE_MIN_LIFE, SPARE_PATH, decode_label, encode_label, request
 from pywire.quic import QuicLane
 from pywire.signal import Signal
@@ -232,6 +233,26 @@ def dialing(
 ) -> AbstractAsyncContextManager[Calls]:
     """Lanes as gRPC calls to *host*, for the life of the block. See `quic.dialing`."""
     return quic.dialing(Calls, host, port, configuration, settings, authority)
+
+
+@asynccontextmanager
+async def tunneling(
+    host: str,
+    port: int,
+    configuration: QuicConfiguration,
+    settings: mux.Settings | None = None,
+    authority: str | None = None,
+) -> AsyncIterator[mux.Mux]:
+    """A carrier in one tunnel call over HTTP/3 to *host*, for the life of the block: the way through a balancer.
+
+    The connection offers no spares: a `tunnel.TunnelServer` behind the balancer answers none.
+    """
+    outer = Settings(spares=0)
+    async with (
+        dialing(host, port, configuration, outer, authority) as calls,
+        tunnel.inside(await calls.open(tunnel.TUNNEL), settings) as inner,
+    ):
+        yield inner
 
 
 class CallServer(quic.Server[Calls]):

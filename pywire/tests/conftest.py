@@ -518,12 +518,8 @@ async def _a_tunnel_over_http3(serve: Serve) -> AsyncIterator[Dial]:
 
             @asynccontextmanager
             async def dial() -> AsyncIterator[Dialed]:
-                settings = calls.Settings(spares=0)
-                async with (
-                    calls.dialing("127.0.0.1", port, quic_client(), settings, authority="localhost") as outer,
-                    tunnel.inside(await outer.open(tunnel.TUNNEL)) as mux,
-                ):
-                    yield Dialed(mux, outer.abort)
+                async with calls.tunneling("127.0.0.1", port, quic_client(), authority="localhost") as mux:
+                    yield Dialed(mux, mux._link.aclose)
 
             yield dial
             tasks.cancel_scope.cancel()
