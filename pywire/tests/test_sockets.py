@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import tempfile
 
 import anyio
+import msgspec
 import pytest
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from pywire.framing import FramingError, frame, read_message
 from pywire.inproc import pipe
-from pywire.sockets import Settings, Sockets
+from pywire.sockets import Greeting, Settings, Sockets, SocketsServer
 
 
 async def test_messages_come_back_whole_however_the_bytes_split() -> None:
@@ -65,17 +67,39 @@ async def test_a_message_over_the_limit_is_refused() -> None:
             await read_message(BufferedByteReceiveStream(far), 16)
 
 
-async def test_a_connection_that_never_names_its_lane_is_closed() -> None:
+async def test_a_connection_that_never_names_a_live_carrier_is_closed() -> None:
     settings = Settings(greeting_timeout=0.2)
     with anyio.fail_after(5), tempfile.TemporaryDirectory() as where:
         path = f"{where}/listener"
-        async with Sockets.serving(
-            await anyio.create_unix_listener(path), anyio.UNIXConnectable(f"{where}/nobody"), settings
-        ) as carrier:
+        async with SocketsServer.serving(
+            await anyio.create_unix_listener(path), anyio.UNIXConnectable, settings
+        ) as server:
             silent = await anyio.connect_unix(path)
             garbage = await anyio.connect_unix(path)
             await garbage.send(b"GET / HTTP/1.1\r\n\r\n")
-            for stream in (silent, garbage):
+            stranger = await anyio.connect_unix(path)
+            await stranger.send(frame(msgspec.msgpack.encode(Greeting("nobody", "lane"))))
+            for stream in (silent, garbage, stranger):
                 with pytest.raises((anyio.EndOfStream, anyio.BrokenResourceError)):
                     await stream.receive()
-            assert carrier.refused == 2
+            assert server.refused == 3
+
+
+async def test_a_dialer_that_goes_takes_its_carrier_with_it() -> None:
+    """The server keeps a carrier while its link is up, and one dialer's loss leaves the others alone."""
+    with anyio.fail_after(5), tempfile.TemporaryDirectory() as where:
+        path = f"{where}/listener"
+        async with SocketsServer.serving(await anyio.create_unix_listener(path), anyio.UNIXConnectable) as server:
+
+            async def dialing(name: str) -> contextlib.AbstractAsyncContextManager[Sockets]:
+                back = f"{where}/{name}"
+                return Sockets.dialing(await anyio.create_unix_listener(back), anyio.UNIXConnectable(path), back)
+
+            async with await dialing("staying") as staying:
+                async with await dialing("going") as going:
+                    first, second = await server.accept(), await server.accept()
+                    assert {first.ident, second.ident} == {staying.ident, going.ident}
+                    gone = first if first.ident == going.ident else second
+                with pytest.raises(anyio.BrokenResourceError):
+                    await gone.accept()
+                assert set(server.carriers) == {staying.ident}

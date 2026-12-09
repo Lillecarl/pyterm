@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+import itertools
 import socket
 import sys
 import tempfile
@@ -15,7 +17,7 @@ from ssh_servers import SSHD, Connect, an_asyncssh_server, an_openssh_server
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
-from pywire.sockets import Sockets
+from pywire.sockets import Sockets, SocketsServer
 from pywire.ssh import RelayOverSSH, UnixListenerOverSSH, UnixPathOverSSH
 
 
@@ -27,14 +29,30 @@ class MuxPair:
     """Only the inproc link takes faults."""
 
 
+Sever = Callable[[], Awaitable[None]]
+"""Drop one side's link, or every lane it holds, without a goodbye."""
+
+Serve = Callable[[Carrier, Sever], Awaitable[None]]
+"""The listener's side of one carrier that arrived: it runs until it returns, and then the carrier closes."""
+
+
+@dataclass(frozen=True, slots=True)
+class Dialed:
+    carrier: Carrier
+    sever: Sever
+
+
+Dial = Callable[[], AbstractAsyncContextManager[Dialed]]
+Network = Callable[[Serve], AbstractAsyncContextManager[Dial]]
+"""A listener that runs *serve* for each carrier that arrives, and a way to dial it, as often as wanted."""
+
+
 @dataclass(frozen=True, slots=True)
 class Pair:
     dialer: Carrier
     listener: Carrier
-    sever_dialer: Callable[[], Awaitable[None]]
-    """Drop the dialer's link, or every lane it holds, without a goodbye."""
-    sever_listener: Callable[[], Awaitable[None]]
-    """The same from the listener's side."""
+    sever_dialer: Sever
+    sever_listener: Sever
 
 
 async def _inproc() -> tuple[anyio.abc.ByteStream, anyio.abc.ByteStream, Faults | None]:
@@ -70,24 +88,70 @@ async def a_mux_pair(link: str, settings: Settings | None = None) -> AsyncIterat
         yield MuxPair(dialer, listener, faults)
 
 
-def _a_mux_carrier(link: str) -> Callable[[], AbstractAsyncContextManager[Pair]]:
+async def _serve_mux(serve: Serve, link: anyio.abc.ByteStream) -> None:
+    async with Mux.over(link, Side.LISTENER) as mux:
+        await serve(mux, mux._link.aclose)
+
+
+def _a_mux_network(link: str) -> Network:
+    """Each dial makes a fresh link of one kind, with a mux at either end."""
+
     @asynccontextmanager
-    async def make() -> AsyncIterator[Pair]:
-        async with a_mux_pair(link) as pair:
-            yield Pair(pair.dialer, pair.listener, pair.dialer._link.aclose, pair.listener._link.aclose)
+    async def make(serve: Serve) -> AsyncIterator[Dial]:
+        async with anyio.create_task_group() as tasks:
+
+            @asynccontextmanager
+            async def dial() -> AsyncIterator[Dialed]:
+                near, far, _ = await LINKS[link]()
+                tasks.start_soon(_serve_mux, serve, far)
+                async with Mux.over(near, Side.DIALER) as mux:
+                    yield Dialed(mux, mux._link.aclose)
+
+            yield dial
+            tasks.cancel_scope.cancel()
 
     return make
 
 
 @asynccontextmanager
-async def _a_sockets_pair() -> AsyncIterator[Pair]:
+async def _serving_arrivals(server: SocketsServer, serve: Serve) -> AsyncIterator[None]:
+    async with anyio.create_task_group() as tasks:
+
+        async def run(carrier: Sockets) -> None:
+            try:
+                await serve(carrier, carrier.close)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await carrier.close()
+
+        async def arrivals() -> None:
+            while True:
+                tasks.start_soon(run, await server.accept())
+
+        tasks.start_soon(arrivals)
+        yield
+        tasks.cancel_scope.cancel()
+
+
+@asynccontextmanager
+async def _a_sockets_network(serve: Serve) -> AsyncIterator[Dial]:
+    """Unix sockets on one host: each dial announces a carrier with a back socket of its own."""
     with tempfile.TemporaryDirectory() as where:
-        near, far = f"{where}/dialer", f"{where}/listener"
+        far, names = f"{where}/listener", itertools.count()
         async with (
-            Sockets.serving(await anyio.create_unix_listener(near), anyio.UNIXConnectable(far)) as dialer,
-            Sockets.serving(await anyio.create_unix_listener(far), anyio.UNIXConnectable(near)) as listener,
+            SocketsServer.serving(await anyio.create_unix_listener(far), anyio.UNIXConnectable) as server,
+            _serving_arrivals(server, serve),
         ):
-            yield Pair(dialer, listener, dialer.close, listener.close)
+
+            @asynccontextmanager
+            async def dial() -> AsyncIterator[Dialed]:
+                back = f"{where}/back-{next(names)}"
+                async with Sockets.dialing(
+                    await anyio.create_unix_listener(back), anyio.UNIXConnectable(far), back
+                ) as carrier:
+                    yield Dialed(carrier, carrier.close)
+
+            yield dial
 
 
 @asynccontextmanager
@@ -105,56 +169,70 @@ def a_closed_openssh_server() -> AbstractAsyncContextManager[Connect]:
 
 
 @asynccontextmanager
-async def _a_relay_carrier() -> AsyncIterator[Pair]:
-    """One exec channel runs `pywire.relay` to the listener's socket, and the mux goes over it."""
-    async with a_closed_openssh_server() as connect, connect() as connection:
+async def _a_relay_network(serve: Serve) -> AsyncIterator[Dial]:
+    """Each dial is an SSH connection whose one exec channel runs `pywire.relay`, with the mux over it."""
+    async with a_closed_openssh_server() as connect:
         with tempfile.TemporaryDirectory() as where:
             path = f"{where}/listener"
-            async with await anyio.create_unix_listener(path) as unix:
-                link = await RelayOverSSH(connection, path, sys.executable).connect()
-                accepted = await unix.accept()
-            async with (
-                Mux.over(link, Side.DIALER) as dialer,
-                Mux.over(accepted, Side.LISTENER) as listener,
-            ):
+            async with await anyio.create_unix_listener(path) as unix, anyio.create_task_group() as tasks:
+                tasks.start_soon(unix.serve, functools.partial(_serve_mux, serve))
 
-                async def sever() -> None:
-                    connection.abort()
+                @asynccontextmanager
+                async def dial() -> AsyncIterator[Dialed]:
+                    async with connect() as connection:
+                        link = await RelayOverSSH(connection, path, sys.executable).connect()
+                        async with Mux.over(link, Side.DIALER) as mux:
 
-                yield Pair(dialer, listener, sever, listener._link.aclose)
+                            async def sever() -> None:
+                                connection.abort()
+
+                            yield Dialed(mux, sever)
+
+                yield dial
+                tasks.cancel_scope.cancel()
 
 
-def _an_ssh_carrier(
-    server: Callable[[], AbstractAsyncContextManager[Connect]],
-) -> Callable[[], AbstractAsyncContextManager[Pair]]:
-    """The dialer reaches the listener's socket through SSH; the listener's lanes come back through a forward."""
+def _an_ssh_network(server: Callable[[], AbstractAsyncContextManager[Connect]]) -> Network:
+    """Each dial is an SSH connection: lanes go to the listener's socket, and come back through a fresh forward."""
 
     @asynccontextmanager
-    async def make() -> AsyncIterator[Pair]:
-        async with server() as connect, connect() as connection:
+    async def make(serve: Serve) -> AsyncIterator[Dial]:
+        async with server() as connect:
             with tempfile.TemporaryDirectory() as where:
-                far, back = f"{where}/listener", f"{where}/back"
+                far, names = f"{where}/listener", itertools.count()
                 async with (
-                    Sockets.serving(await anyio.create_unix_listener(far), anyio.UNIXConnectable(back)) as listener,
-                    Sockets.serving(
-                        await UnixListenerOverSSH.create(connection, back), UnixPathOverSSH(connection, far)
-                    ) as dialer,
+                    SocketsServer.serving(await anyio.create_unix_listener(far), anyio.UNIXConnectable) as sockets,
+                    _serving_arrivals(sockets, serve),
                 ):
 
-                    async def sever() -> None:
-                        connection.abort()
+                    @asynccontextmanager
+                    async def dial() -> AsyncIterator[Dialed]:
+                        back = f"{where}/back-{next(names)}"
+                        async with (
+                            connect() as connection,
+                            Sockets.dialing(
+                                await UnixListenerOverSSH.create(connection, back),
+                                UnixPathOverSSH(connection, far),
+                                back,
+                            ) as carrier,
+                        ):
 
-                    yield Pair(dialer, listener, sever, listener.close)
+                            async def sever() -> None:
+                                connection.abort()
+
+                            yield Dialed(carrier, sever)
+
+                    yield dial
 
     return make
 
 
-CARRIERS: dict[str, Callable[[], AbstractAsyncContextManager[Pair]]] = {
-    **{f"mux-{link}": _a_mux_carrier(link) for link in LINKS},
-    "sockets-unix": _a_sockets_pair,
-    "ssh-asyncssh": _an_ssh_carrier(an_asyncssh_server),
-    "ssh-openssh": _an_ssh_carrier(_an_openssh_server),
-    "ssh-relay": _a_relay_carrier,
+CARRIERS: dict[str, Network] = {
+    **{f"mux-{link}": _a_mux_network(link) for link in LINKS},
+    "sockets-unix": _a_sockets_network,
+    "ssh-asyncssh": _an_ssh_network(an_asyncssh_server),
+    "ssh-openssh": _an_ssh_network(_an_openssh_server),
+    "ssh-relay": _a_relay_network,
 }
 
 
@@ -163,8 +241,22 @@ def link(request: pytest.FixtureRequest) -> str:
     return request.param
 
 
-def a_pair(carrier: str) -> AbstractAsyncContextManager[Pair]:
-    return CARRIERS[carrier]()
+@asynccontextmanager
+async def a_pair(carrier: str) -> AsyncIterator[Pair]:
+    """One dial of a carrier, and the carrier that arrived for it."""
+    arrived_send, arrived_receive = anyio.create_memory_object_stream[tuple[Carrier, Sever]](1)
+    done = anyio.Event()
+
+    async def serve(listener: Carrier, sever: Sever) -> None:
+        await arrived_send.send((listener, sever))
+        await done.wait()
+
+    async with CARRIERS[carrier](serve) as dial, dial() as dialed:
+        listener, sever_listener = await arrived_receive.receive()
+        try:
+            yield Pair(dialed.carrier, listener, dialed.sever, sever_listener)
+        finally:
+            done.set()
 
 
 @pytest.fixture(params=list(CARRIERS))
