@@ -1,0 +1,514 @@
+"""Channels that outlive the carrier under them.
+
+A session runs over one carrier at a time. When the carrier goes, the dialer
+makes a new one and the session resumes on it: each side says, per channel,
+the number of the next message it wants, and the other resends from there
+out of its outbox. A channel delivers each message once and in order, across
+any number of lost carriers.
+
+On each carrier the dialer first opens a control lane and sends `Hello`; the
+listener answers with its own. Acks travel on the control lane, never behind
+data a peer is not reading. Each channel has a lane of its own, which starts
+with `Attach` and then carries numbered `Data` and one `End`. Only the side
+that opened a channel attaches it again on a new carrier.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+import secrets
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass, field
+
+import anyio
+import anyio.abc
+import msgspec
+from anyio.streams.buffered import BufferedByteReceiveStream
+
+from pywire.carrier import Carrier, Lane
+from pywire.framing import FramingError, frame, read_message
+from pywire.signal import Signal
+
+CONTROL = "~control"
+"""The label of a carrier's control lane."""
+
+
+class Hello(msgspec.Struct, frozen=True, tag="hello"):
+    session: str
+    wanted: dict[str, int]
+    """Per channel this side knows, the number of the next message it wants."""
+    finished: list[str] = []
+    """Channels this side has done with: both `End`s went through."""
+    resumed: bool = False
+    """In the listener's answer: it knew the session already."""
+
+
+class Ack(msgspec.Struct, frozen=True, tag="ack"):
+    channel: str
+    wanted: int
+
+
+class Attach(msgspec.Struct, frozen=True, tag="attach"):
+    channel: str
+    label: str
+
+
+class Data(msgspec.Struct, frozen=True, tag="data"):
+    number: int
+    payload: bytes
+
+
+class End(msgspec.Struct, frozen=True, tag="end"):
+    number: int
+
+
+type ControlMessage = Hello | Ack
+type LaneMessage = Attach | Data | End
+
+_encode = msgspec.msgpack.Encoder().encode
+_control = msgspec.msgpack.Decoder(ControlMessage)
+_lane = msgspec.msgpack.Decoder(LaneMessage)
+
+CARRIER_ERRORS = (
+    anyio.BrokenResourceError,
+    anyio.ClosedResourceError,
+    anyio.EndOfStream,
+    anyio.IncompleteRead,
+    FramingError,
+    msgspec.DecodeError,
+    OSError,
+    TimeoutError,
+)
+"""What ends one carrier's run. The session goes on over the next one."""
+
+
+class SessionLost(Exception):
+    """The session ended: it closed, the peer forgot it, or no carrier came back in time."""
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    outbox: int = 1 << 20
+    """Bytes a channel holds that the peer has not acked. A send waits for room."""
+    message_limit: int = 16 << 20
+    hello_timeout: float = 10.0
+    redial_delay: float = 0.05
+    """The first wait before a redial; it doubles up to `redial_delay_max`."""
+    redial_delay_max: float = 2.0
+    linger: float = 30.0
+    """Seconds the dialer goes on redialing before the session is lost."""
+
+
+@dataclass
+class Outbox:
+    """What a channel sent and the peer has not acked, by number."""
+
+    limit: int
+    entries: deque[tuple[int, bytes]] = field(default_factory=deque)
+    next_number: int = 0
+    size: int = 0
+
+    def has_room(self, size: int) -> bool:
+        return not self.entries or self.size + size <= self.limit
+
+    def push(self, message: Data | End) -> None:
+        encoded = frame(_encode(message))
+        self.entries.append((self.next_number, encoded))
+        self.next_number += 1
+        self.size += len(encoded)
+
+    def acked(self, wanted: int) -> bool:
+        """Drop everything below *wanted*. True when something went."""
+        dropped = False
+        while self.entries and self.entries[0][0] < wanted:
+            self.size -= len(self.entries.popleft()[1])
+            dropped = True
+        return dropped
+
+    def since(self, number: int) -> list[tuple[int, bytes]]:
+        return [(at, encoded) for at, encoded in self.entries if at >= number]
+
+
+class Channel:
+    """Messages both ways, each delivered once and in order, whatever happens to the carrier."""
+
+    def __init__(self, session: Session, key: str, label: str, *, opener: bool) -> None:
+        self.session = session
+        self.key = key
+        self.label = label
+        self.opener = opener
+        self.outbox = Outbox(session.settings.outbox)
+        self.wanted = 0
+        """The number of the next message this side wants."""
+        self._sent = 0
+        """The number of the next message to write on the current lane."""
+        self._ending = False
+        self._ended = False
+        self._lane: Lane | None = None
+        self._reader: BufferedByteReceiveStream | None = None
+        self._carrier: Carrier | None = None
+        self._changed = Signal()
+        self._writing = anyio.Lock()
+        self._reading = anyio.Lock()
+
+    def __repr__(self) -> str:
+        return "<Channel %s %r>" % (self.key, self.label)
+
+    async def send(self, payload: bytes) -> None:
+        if self._ending:
+            raise anyio.ClosedResourceError
+        await self._room(len(payload))
+        self.outbox.push(Data(self.outbox.next_number, payload))
+        await self._flush()
+
+    async def receive(self) -> bytes:
+        """The next message. `EndOfStream` once the peer's `End` arrived."""
+        async with self._reading:
+            while True:
+                self.session._check()
+                if self._ended:
+                    raise anyio.EndOfStream
+                reader, lane = self._reader, self._lane
+                if reader is None or lane is None:
+                    await self._changed.wait()
+                    continue
+                try:
+                    message = _lane.decode(await read_message(reader, self.session.settings.message_limit))
+                except CARRIER_ERRORS:
+                    await self._detach(lane)
+                    continue
+                if isinstance(message, Attach) or message.number > self.wanted:
+                    await self._detach(lane)
+                    continue
+                if message.number < self.wanted:
+                    continue
+                self.wanted += 1
+                self.session._ack(self)
+                if isinstance(message, End):
+                    self._ended = True
+                    await self._forget_if_done()
+                    raise anyio.EndOfStream
+                return message.payload
+
+    async def aclose(self) -> None:
+        """Send `End` after everything sent before it. The peer's reading ends once it has them all."""
+        if self._ending:
+            return
+        self._ending = True
+        await self._room(0)
+        self.outbox.push(End(self.outbox.next_number))
+        await self._flush()
+
+    async def _room(self, size: int) -> None:
+        while not self.outbox.has_room(size):
+            self.session._check()
+            await self._changed.wait()
+        self.session._check()
+
+    async def _flush(self) -> None:
+        """Write every message not yet on the lane, in number order, whoever pushed it."""
+        async with self._writing:
+            lane = self._lane
+            if lane is None:
+                return
+            try:
+                for number, encoded in self.outbox.since(self._sent):
+                    await lane.send(encoded)
+                    self._sent = number + 1
+            except CARRIER_ERRORS:
+                await self._detach(lane)
+
+    async def _acked(self, wanted: int) -> None:
+        if self.outbox.acked(wanted):
+            self._changed.fire()
+            await self._forget_if_done()
+
+    async def _forget_if_done(self) -> None:
+        """Both `End`s went through: the channel and its lane go."""
+        if self._ended and self._ending and not self.outbox.entries:
+            self.session._forget(self)
+            if self._lane is not None:
+                await self._detach(self._lane)
+
+    async def _attach(self, carrier: Carrier, lane: Lane, reader: BufferedByteReceiveStream, peer_wants: int) -> None:
+        async with self._writing:
+            old = self._lane
+            self._lane, self._reader, self._carrier = lane, reader, carrier
+            self._sent = peer_wants
+            self._changed.fire()
+        if old is not None:
+            with contextlib.suppress(*CARRIER_ERRORS):
+                await old.aclose()
+        await self._flush()
+
+    async def _detach(self, lane: Lane) -> None:
+        if self._lane is lane:
+            self._lane = self._reader = self._carrier = None
+            self._changed.fire()
+        with contextlib.suppress(*CARRIER_ERRORS):
+            await lane.aclose()
+
+
+class Session:
+    """Channels to one peer. Make one with `Session.dialing`, or take one from `SessionServer.accept`."""
+
+    def __init__(self, ident: str, *, dialer: bool, settings: Settings) -> None:
+        self.ident = ident
+        self.dialer = dialer
+        self.settings = settings
+        self.channels: dict[str, Channel] = {}
+        self._finished: set[str] = set()
+        """Channels done with here that the peer may not be done with: kept until its Hello says so."""
+        self._numbers = itertools.count()
+        self._accept_send, self._accept_receive = anyio.create_memory_object_stream[Channel](64)
+        self._acks: dict[str, int] = {}
+        self._acks_due = Signal()
+        self._carrier: Carrier | None = None
+        self._run_scope: anyio.CancelScope | None = None
+        self._run_done = anyio.Event()
+        self._run_done.set()
+        self._failure: SessionLost | None = None
+        self._changed = Signal()
+        self.carriers = 0
+        """Carriers this session has run over."""
+
+    @classmethod
+    @asynccontextmanager
+    async def dialing(
+        cls,
+        redial: Callable[[], AbstractAsyncContextManager[Carrier]],
+        settings: Settings | None = None,
+    ) -> AsyncIterator[Session]:
+        """A session over whatever *redial* gives, again after each loss, for the life of the block."""
+        session = cls(secrets.token_hex(16), dialer=True, settings=settings or Settings())
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(session._dial, redial)
+            try:
+                yield session
+            finally:
+                session._fail(SessionLost("the session closed"))
+                tasks.cancel_scope.cancel()
+
+    @property
+    def failure(self) -> SessionLost | None:
+        return self._failure
+
+    async def open(self, label: str) -> Channel:
+        self._check()
+        key = "%s%d" % ("d" if self.dialer else "l", next(self._numbers))
+        channel = self.channels[key] = Channel(self, key, label, opener=True)
+        carrier = self._carrier
+        if carrier is not None:
+            with contextlib.suppress(*CARRIER_ERRORS):
+                await self._attach_opened(carrier, channel, 0)
+        return channel
+
+    async def accept(self) -> Channel:
+        try:
+            return await self._accept_receive.receive()
+        except anyio.EndOfStream:
+            self._check()
+            raise
+
+    async def wait_idle(self) -> None:
+        """Until every channel is done: both `End`s through, and every message acked."""
+        while self.channels:
+            self._check()
+            await self._changed.wait()
+
+    async def wait_for_carrier(self) -> None:
+        while self._carrier is None:
+            self._check()
+            await self._changed.wait()
+
+    def _check(self) -> None:
+        if self._failure is not None:
+            raise self._failure
+
+    def _fail(self, failure: SessionLost) -> None:
+        if self._failure is None:
+            self._failure = failure
+        self._accept_send.close()
+        if self._run_scope is not None:
+            self._run_scope.cancel()
+        self._changed.fire()
+        for channel in self.channels.values():
+            channel._changed.fire()
+
+    def _forget(self, channel: Channel) -> None:
+        self.channels.pop(channel.key, None)
+        self._finished.add(channel.key)
+        self._changed.fire()
+
+    def _ack(self, channel: Channel) -> None:
+        self._acks[channel.key] = channel.wanted
+        self._acks_due.fire()
+
+    def _wanted(self) -> dict[str, int]:
+        return {key: channel.wanted for key, channel in self.channels.items()}
+
+    def _hello(self, *, resumed: bool = False) -> bytes:
+        return frame(_encode(Hello(self.ident, self._wanted(), sorted(self._finished), resumed)))
+
+    async def _dial(self, redial: Callable[[], AbstractAsyncContextManager[Carrier]]) -> None:
+        delay = self.settings.redial_delay
+        alone_since = anyio.current_time()
+        while self._failure is None:
+            with contextlib.suppress(*CARRIER_ERRORS):
+                async with redial() as carrier:
+                    control = await carrier.open(CONTROL)
+                    reader = BufferedByteReceiveStream(control)
+                    with anyio.fail_after(self.settings.hello_timeout):
+                        await control.send(self._hello())
+                        answer = _control.decode(await read_message(reader, self.settings.message_limit))
+                    if not isinstance(answer, Hello) or answer.session != self.ident:
+                        raise FramingError("the listener answered %r" % (answer,))
+                    if self.carriers and not answer.resumed:
+                        self._fail(SessionLost("the listener forgot the session"))
+                        return
+                    delay = self.settings.redial_delay
+                    await self._run(carrier, control, reader, answer)
+                    alone_since = anyio.current_time()
+            if anyio.current_time() - alone_since > self.settings.linger:
+                self._fail(SessionLost("no carrier for %.0f seconds" % (self.settings.linger,)))
+                return
+            await anyio.sleep(delay)
+            delay = min(delay * 2, self.settings.redial_delay_max)
+
+    async def _take(self, carrier: Carrier, control: Lane, reader: BufferedByteReceiveStream, hello: Hello) -> None:
+        """Run over a carrier a returning dialer brought, after the run it replaces has ended."""
+        if self._run_scope is not None:
+            self._run_scope.cancel()
+        await self._run_done.wait()
+        with anyio.fail_after(self.settings.hello_timeout):
+            await control.send(self._hello(resumed=self.carriers > 0))
+        await self._run(carrier, control, reader, hello)
+
+    async def _run(self, carrier: Carrier, control: Lane, reader: BufferedByteReceiveStream, peer: Hello) -> None:
+        """Serve the channels over *carrier* until it fails."""
+        wanted = peer.wanted
+        self._finished = {key for key in self._finished if key in wanted}
+        self._run_done = anyio.Event()
+        try:
+            with anyio.CancelScope() as self._run_scope:
+                self.carriers += 1
+                for channel in list(self.channels.values()):
+                    if channel.key in peer.finished:
+                        channel._ended = True
+                        await channel._acked(channel.outbox.next_number)
+                    else:
+                        await channel._acked(wanted.get(channel.key, 0))
+                self._carrier = carrier
+                self._changed.fire()
+                async with anyio.create_task_group() as tasks:
+
+                    async def until_lost(job: Callable[[], Awaitable[None]]) -> None:
+                        """A failure ends the run; the control and accept loops end only by failing."""
+                        try:
+                            await job()
+                        except CARRIER_ERRORS:
+                            tasks.cancel_scope.cancel()
+
+                    tasks.start_soon(until_lost, lambda: self._read_control(reader))
+                    tasks.start_soon(until_lost, lambda: self._write_acks(control))
+                    tasks.start_soon(until_lost, lambda: self._accept_lanes(carrier, wanted))
+                    for channel in list(self.channels.values()):
+                        if channel.opener:
+                            tasks.start_soon(
+                                until_lost, lambda c=channel: self._attach_opened(carrier, c, wanted.get(c.key, 0))
+                            )
+        finally:
+            with anyio.CancelScope(shield=True):
+                self._carrier = None
+                self._run_scope = None
+                for channel in list(self.channels.values()):
+                    if channel._lane is not None:
+                        await channel._detach(channel._lane)
+                with contextlib.suppress(*CARRIER_ERRORS):
+                    await control.aclose()
+                self._run_done.set()
+
+    async def _read_control(self, reader: BufferedByteReceiveStream) -> None:
+        while True:
+            message = _control.decode(await read_message(reader, self.settings.message_limit))
+            if not isinstance(message, Ack):
+                raise FramingError("%r after the hello" % (message,))
+            channel = self.channels.get(message.channel)
+            if channel is not None:
+                await channel._acked(message.wanted)
+
+    async def _write_acks(self, control: Lane) -> None:
+        # Everything this side consumed so far, again: the peer may have missed it on the last carrier.
+        self._acks.update(self._wanted())
+        while True:
+            while not self._acks:
+                await self._acks_due.wait()
+            acks, self._acks = self._acks, {}
+            await control.send(b"".join(frame(_encode(Ack(key, wanted))) for key, wanted in acks.items()))
+
+    async def _accept_lanes(self, carrier: Carrier, wanted: dict[str, int]) -> None:
+        async with anyio.create_task_group() as tasks:
+            while True:
+                tasks.start_soon(self._attach_accepted, carrier, await carrier.accept(), wanted)
+
+    async def _attach_accepted(self, carrier: Carrier, lane: Lane, wanted: dict[str, int]) -> None:
+        reader = BufferedByteReceiveStream(lane)
+        try:
+            with anyio.fail_after(self.settings.hello_timeout):
+                attach = _lane.decode(await read_message(reader, self.settings.message_limit))
+            if not isinstance(attach, Attach):
+                raise FramingError("a lane began with %r" % (attach,))
+        except CARRIER_ERRORS:
+            with contextlib.suppress(*CARRIER_ERRORS):
+                await lane.aclose()
+            return
+        if attach.channel in self._finished:
+            with contextlib.suppress(*CARRIER_ERRORS):
+                await lane.aclose()
+            return
+        channel = self.channels.get(attach.channel)
+        fresh = channel is None
+        if channel is None:
+            channel = self.channels[attach.channel] = Channel(self, attach.channel, attach.label, opener=False)
+        await channel._attach(carrier, lane, reader, wanted.get(attach.channel, 0))
+        if fresh:
+            with contextlib.suppress(anyio.WouldBlock, anyio.ClosedResourceError):
+                self._accept_send.send_nowait(channel)
+
+    async def _attach_opened(self, carrier: Carrier, channel: Channel, peer_wants: int) -> None:
+        if channel._carrier is carrier:
+            return
+        channel._carrier = carrier
+        lane = await carrier.open(channel.key)
+        await lane.send(frame(_encode(Attach(channel.key, channel.label))))
+        await channel._attach(carrier, lane, BufferedByteReceiveStream(lane), peer_wants)
+
+
+class SessionServer:
+    """The listener's side: each carrier that arrives starts a session or resumes one."""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or Settings()
+        self.sessions: dict[str, Session] = {}
+        self._accept_send, self._accept_receive = anyio.create_memory_object_stream[Session](64)
+
+    async def accept(self) -> Session:
+        return await self._accept_receive.receive()
+
+    async def serve(self, carrier: Carrier) -> None:
+        """Run whichever session the dialer names over *carrier*, until the carrier fails."""
+        with contextlib.suppress(*CARRIER_ERRORS):
+            with anyio.fail_after(self.settings.hello_timeout):
+                control = await carrier.accept()
+                reader = BufferedByteReceiveStream(control)
+                hello = _control.decode(await read_message(reader, self.settings.message_limit))
+            if not isinstance(hello, Hello) or control.label != CONTROL:
+                raise FramingError("a carrier began with %r" % (hello,))
+            session = self.sessions.get(hello.session)
+            if session is None:
+                session = self.sessions[hello.session] = Session(hello.session, dialer=False, settings=self.settings)
+                self._accept_send.send_nowait(session)
+            await session._take(carrier, control, reader, hello)
