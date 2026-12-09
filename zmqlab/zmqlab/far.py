@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 import anyio
-import zmq
+import zmq.asyncio
 
 from .lanes import Lane
 from .link import End, Link
@@ -23,7 +23,7 @@ __all__ = ["main"]
 
 
 async def serve(base: Path, heartbeat: float) -> None:
-    context: zmq.Context[zmq.Socket[bytes]] = zmq.Context()
+    context = zmq.asyncio.Context()
     link = Link(context, base, End.BINDS, heartbeat=heartbeat)
     print("ready", flush=True)
     try:

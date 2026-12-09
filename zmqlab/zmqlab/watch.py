@@ -26,9 +26,8 @@ from typing import TYPE_CHECKING, Final
 
 import anyio
 import zmq
+import zmq.asyncio
 from zmq.utils.monitor import parse_monitor_message
-
-from .asock import AnyioSocket
 
 if TYPE_CHECKING:
     from .lanes import Lane
@@ -62,9 +61,9 @@ class LinkWatch:
             for lane, monitor in self.link.monitors.items():
                 tasks.start_soon(self._follow, lane, monitor)
 
-    async def _follow(self, lane: Lane, monitor: AnyioSocket) -> None:
+    async def _follow(self, lane: Lane, monitor: zmq.asyncio.Socket) -> None:
         while True:
-            event = parse_monitor_message(await monitor.receive())["event"]
+            event = parse_monitor_message(await monitor.recv_multipart())["event"]
             was = self.up
             self.lanes_up[lane] = event == zmq.EVENT_HANDSHAKE_SUCCEEDED
             if self.up != was:

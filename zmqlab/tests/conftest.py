@@ -3,18 +3,18 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
-import zmq
-
-
-@pytest.fixture(params=["asyncio", "trio"])
-def anyio_backend(request: pytest.FixtureRequest) -> str:
-    "Every coroutine test runs on both backends: the lab's driver must not lean on asyncio."
-    return request.param
+import zmq.asyncio
 
 
 @pytest.fixture
-def context() -> Iterator[zmq.Context[zmq.Socket[bytes]]]:
-    context: zmq.Context[zmq.Socket[bytes]] = zmq.Context()
+def anyio_backend() -> str:
+    "anyio on asyncio, which zmq.asyncio and asyncssh need."
+    return "asyncio"
+
+
+@pytest.fixture
+def context() -> Iterator[zmq.asyncio.Context]:
+    context = zmq.asyncio.Context()
     try:
         yield context
     finally:

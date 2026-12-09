@@ -14,8 +14,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 import zmq
+import zmq.asyncio
 
-from .asock import AnyioSocket
 from .lanes import DELIVERY_OF, HIGH_WATER_OF, LANE_OF, Delivery, Kind, Lane
 from .watch import WATCHED
 
@@ -52,17 +52,17 @@ class Link:
 
     def __init__(
         self,
-        context: zmq.Context[zmq.Socket[bytes]],
+        context: zmq.asyncio.Context,
         base: Path,
         end: End,
         lane_of: Mapping[Kind, Lane] = LANE_OF,
         heartbeat: float | None = None,
     ) -> None:
         self.lane_of = dict(lane_of)
-        self.sockets: dict[Lane, AnyioSocket] = {}
+        self.sockets: dict[Lane, zmq.asyncio.Socket] = {}
         #: Each lane's monitor, attached before the lane binds or dials:
         #: one attached after misses the handshake (`zmqlab.watch`).
-        self.monitors: dict[Lane, AnyioSocket] = {}
+        self.monitors: dict[Lane, zmq.asyncio.Socket] = {}
         for lane in sorted(set(self.lane_of.values())):
             socket = context.socket(zmq.DEALER)
             socket.setsockopt(zmq.LINGER, 0)
@@ -73,12 +73,12 @@ class Link:
             if heartbeat is not None:
                 socket.setsockopt(zmq.HEARTBEAT_IVL, round(heartbeat * 1000))
                 socket.setsockopt(zmq.HEARTBEAT_TIMEOUT, round(heartbeat * 3000))
-            self.monitors[lane] = AnyioSocket(socket.get_monitor_socket(WATCHED))
+            self.monitors[lane] = socket.get_monitor_socket(WATCHED)
             if end is End.BINDS:
                 socket.bind(endpoint(base, lane))
             else:
                 socket.connect(endpoint(base, lane))
-            self.sockets[lane] = AnyioSocket(socket)
+            self.sockets[lane] = socket
 
     def _only_kind(self, lane: Lane) -> Kind:
         "The one kind a latest lane carries: conflate takes no second frame to name it."
@@ -88,13 +88,13 @@ class Link:
     async def send(self, kind: Kind, payload: bytes) -> None:
         lane = self.lane_of[kind]
         if DELIVERY_OF[lane] is Delivery.LATEST:
-            await self.sockets[lane].send([payload])
+            await self.sockets[lane].send_multipart([payload])
         else:
-            await self.sockets[lane].send([kind.encode(), payload])
+            await self.sockets[lane].send_multipart([kind.encode(), payload])
 
     async def receive(self, lane: Lane) -> Message:
         "The next message of one lane. Each lane has its own reader, so none waits for another."
-        frames = await self.sockets[lane].receive()
+        frames = await self.sockets[lane].recv_multipart()
         if DELIVERY_OF[lane] is Delivery.LATEST:
             (payload,) = frames
             return self._only_kind(lane), payload
@@ -103,4 +103,4 @@ class Link:
 
     def close(self) -> None:
         for socket in [*self.monitors.values(), *self.sockets.values()]:
-            socket.close()
+            socket.close(linger=0)
