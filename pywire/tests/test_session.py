@@ -130,7 +130,7 @@ async def test_every_message_arrives_once_and_in_order_across_cuts(seed: int) ->
 @pytest.mark.parametrize("side", ["dialer", "listener"])
 async def test_a_session_resumes_over_a_fresh_carrier_of_every_kind(carrier: str, side: str) -> None:
     """Each cut comes mid-stream, with messages in flight both ways, and a carrier dialed anew carries the rest."""
-    per, cuts = 50, 3
+    per, cuts, padding = 200, 3, b"." * 2000
     phases = [anyio.Event() for _ in range(cuts + 1)]
     delivered, progress = 0, Signal()
     results: dict[str, list[bytes]] = {}
@@ -140,7 +140,7 @@ async def test_a_session_resumes_over_a_fresh_carrier_of_every_kind(carrier: str
         for phase in phases:
             await phase.wait()
             for _ in range(per):
-                await channel.send(b"%d" % (number,))
+                await channel.send(b"%d" % (number,) + padding)
                 number += 1
         await channel.aclose()
 
@@ -180,9 +180,10 @@ async def test_a_session_resumes_over_a_fresh_carrier_of_every_kind(carrier: str
                     await dialer.wait_for_carrier(cut + 1)
                     await until_delivered(4 * per * cut + 2 * per)
                     await sessions.cut(side)
+                    assert delivered < 4 * per * (cut + 1), "the cut came after its phase was delivered"
                 phases[cuts].set()
             for name, got in results.items():
-                assert got == expected(per * (cuts + 1)), name
+                assert got == [b"%d" % (number,) + padding for number in range(per * (cuts + 1))], name
             assert dialer.carriers == cuts + 1
 
 

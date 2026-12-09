@@ -88,13 +88,18 @@ async def a_mux_pair(link: str, settings: Settings | None = None) -> AsyncIterat
         yield MuxPair(dialer, listener, faults)
 
 
-async def _serve_mux(serve: Serve, link: anyio.abc.ByteStream) -> None:
+async def _serve_mux(serve: Serve, link: anyio.abc.ByteStream, sever: Sever | None = None) -> None:
     async with Mux.over(link, Side.LISTENER) as mux:
-        await serve(mux, mux._link.aclose)
+        await serve(mux, sever or mux._link.aclose)
 
 
 def _a_mux_network(link: str) -> Network:
-    """Each dial makes a fresh link of one kind, with a mux at either end."""
+    """Each dial makes a fresh link of one kind, with a mux at either end.
+
+    The inproc link severs with `Faults.cut`, from either side: it breaks both
+    ends at once and drops the bytes in flight, where a close lets the far side
+    read what was buffered.
+    """
 
     @asynccontextmanager
     async def make(serve: Serve) -> AsyncIterator[Dial]:
@@ -102,10 +107,16 @@ def _a_mux_network(link: str) -> Network:
 
             @asynccontextmanager
             async def dial() -> AsyncIterator[Dialed]:
-                near, far, _ = await LINKS[link]()
-                tasks.start_soon(_serve_mux, serve, far)
+                near, far, faults = await LINKS[link]()
+                cut: Sever | None = None
+                if faults is not None:
+
+                    async def cut() -> None:
+                        faults.cut()
+
+                tasks.start_soon(_serve_mux, serve, far, cut)
                 async with Mux.over(near, Side.DIALER) as mux:
-                    yield Dialed(mux, mux._link.aclose)
+                    yield Dialed(mux, cut or mux._link.aclose)
 
             yield dial
             tasks.cancel_scope.cancel()
