@@ -90,21 +90,18 @@ async def test_without_heartbeats_a_frozen_peer_looks_up(context, tmp_path):
             assert watch.up
 
 
-async def test_an_ordered_lane_is_ordered_only_within_one_connection(context, tmp_path):
+async def test_an_ordered_lane_stays_in_order_across_a_reconnect(context, tmp_path):
     """
     Keys sent before the freeze, during it, after the heartbeats dropped
     the peer, and after it came back. All of them come back, once each:
     the dialling end keeps its queue across a reconnect, and the frozen
     end still had what it was sent. A far end that restarts has neither.
 
-    **But not in order.** Measured on both backends:
+    ZeroMQ alone gives them back out of order. Measured:
     `0..11, 20, 12, 21, 13, ... 27, 19, 28, 29, 30..39`. Keys 12 to 19 sat
     in the old connection when the frozen end woke, and 20 to 29 in the
-    new one. The binding DEALER held both connections at once and took
-    from them in turn. So a lane is ordered within one connection only,
-    and pymux on ZeroMQ needs a sequence number on each ordered lane, or a
-    binding end that knows its connections apart (a ROUTER) and drops the
-    old one.
+    new one, and the binding DEALER took from both in turn. The numbers
+    `zmqlab.order` puts on each message restore the order.
     """
     base = tmp_path / "far"
     echoed: list[int] = []
@@ -147,7 +144,4 @@ async def test_an_ordered_lane_is_ordered_only_within_one_connection(context, tm
                 await until_echoed(range(30, 40))
             tasks.cancel_scope.cancel()
 
-    assert sorted(echoed) == list(range(40)), "every key, once: %s" % (echoed,)
-    old = [number for number in echoed if number < 20]
-    new = [number for number in echoed if number >= 20]
-    assert old == sorted(old) and new == sorted(new), "in order within each connection: %s" % (echoed,)
+    assert echoed == list(range(40)), "every key, once, in order: %s" % (echoed,)

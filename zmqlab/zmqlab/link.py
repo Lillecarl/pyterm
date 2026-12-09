@@ -9,6 +9,7 @@ server are both this.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -17,6 +18,7 @@ import zmq
 import zmq.asyncio
 
 from .lanes import DELIVERY_OF, HIGH_WATER_OF, LANE_OF, Delivery, Kind, Lane
+from .order import HEADER, InOrder, Numbered, Numbering
 from .watch import WATCHED
 
 if TYPE_CHECKING:
@@ -79,6 +81,10 @@ class Link:
             else:
                 socket.connect(endpoint(base, lane))
             self.sockets[lane] = socket
+        ordered = [lane for lane in self.sockets if DELIVERY_OF[lane] is Delivery.ORDERED]
+        self.numbering = {lane: Numbering() for lane in ordered}
+        self.in_order: dict[Lane, InOrder[Message]] = {lane: InOrder() for lane in ordered}
+        self.ready: dict[Lane, deque[Message]] = {lane: deque() for lane in ordered}
 
     def _only_kind(self, lane: Lane) -> Kind:
         "The one kind a latest lane carries: conflate takes no second frame to name it."
@@ -90,16 +96,21 @@ class Link:
         if DELIVERY_OF[lane] is Delivery.LATEST:
             await self.sockets[lane].send_multipart([payload])
         else:
-            await self.sockets[lane].send_multipart([kind.encode(), payload])
+            header = self.numbering[lane].next_header()
+            await self.sockets[lane].send_multipart([header, kind.encode(), payload])
 
     async def receive(self, lane: Lane) -> Message:
         "The next message of one lane. Each lane has its own reader, so none waits for another."
-        frames = await self.sockets[lane].recv_multipart()
         if DELIVERY_OF[lane] is Delivery.LATEST:
-            (payload,) = frames
+            (payload,) = await self.sockets[lane].recv_multipart()
             return self._only_kind(lane), payload
-        kind, payload = frames
-        return Kind(kind.decode()), payload
+        ready = self.ready[lane]
+        while not ready:
+            header, kind, payload = await self.sockets[lane].recv_multipart()
+            sender, number = HEADER.unpack(header)
+            message = (Kind(kind.decode()), payload)
+            ready.extend(self.in_order[lane].arrived(Numbered(sender, number, message)))
+        return ready.popleft()
 
     def close(self) -> None:
         for socket in [*self.monitors.values(), *self.sockets.values()]:
