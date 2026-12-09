@@ -52,6 +52,12 @@ class Ack(msgspec.Struct, frozen=True, tag="ack"):
     wanted: int
 
 
+class Forgot(msgspec.Struct, frozen=True, tag="forgot"):
+    """This side is done with a channel: the peer need not keep refusing it."""
+
+    channel: str
+
+
 class Ping(msgspec.Struct, frozen=True, tag="ping"):
     """Sent on a control lane that had nothing else to carry for a heartbeat."""
 
@@ -70,7 +76,7 @@ class End(msgspec.Struct, frozen=True, tag="end"):
     number: int
 
 
-type ControlMessage = Hello | Ack | Ping
+type ControlMessage = Hello | Ack | Forgot | Ping
 type LaneMessage = Attach | Data | End
 
 _encode = msgspec.msgpack.Encoder().encode
@@ -285,6 +291,8 @@ class Session:
         self._numbers = itertools.count()
         self._accept_send, self._accept_receive = anyio.create_memory_object_stream[Channel](64)
         self._acks: dict[str, int] = {}
+        self._forgot: list[str] = []
+        """Channels forgotten here since the last control write."""
         self._acks_due = Signal()
         self._carrier: Carrier | None = None
         self._run_scope: anyio.CancelScope | None = None
@@ -383,6 +391,8 @@ class Session:
     def _forget(self, channel: Channel) -> None:
         self.channels.pop(channel.key, None)
         self._finished.add(channel.key)
+        self._forgot.append(channel.key)
+        self._acks_due.fire()
         self._changed.fire()
 
     def _ack(self, channel: Channel) -> None:
@@ -478,6 +488,10 @@ class Session:
                 message = _control.decode(await read_message(reader, self.settings.message_limit))
                 if isinstance(message, Ping):
                     continue
+                if isinstance(message, Forgot):
+                    self._finished.discard(message.channel)
+                    self._changed.fire()
+                    continue
                 if not isinstance(message, Ack):
                     raise FramingError("%r after the hello" % (message,))
                 channel = self.channels.get(message.channel)
@@ -494,10 +508,11 @@ class Session:
         self._acks.update(self._wanted())
         while True:
             with anyio.move_on_after(self.settings.heartbeat):
-                while not self._acks:
+                while not self._acks and not self._forgot:
                     await self._acks_due.wait()
             acks, self._acks = self._acks, {}
-            messages = [Ack(key, wanted) for key, wanted in acks.items()] or [Ping()]
+            forgot, self._forgot = self._forgot, []
+            messages = [Ack(key, wanted) for key, wanted in acks.items()] + [Forgot(key) for key in forgot] or [Ping()]
             await control.send(b"".join(frame(_encode(message)) for message in messages))
 
     async def _accept_lanes(self, carrier: Carrier, wanted: dict[str, int]) -> None:

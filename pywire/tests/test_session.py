@@ -269,6 +269,28 @@ def inproc_redial(
     return redial
 
 
+async def test_channels_done_on_a_steady_carrier_leave_nothing_behind() -> None:
+    """Without a new Hello to prune it, the record of finished channels still empties."""
+    with anyio.fail_after(5):
+        async with a_session_over_faults(Settings()) as (sessions, _):
+            for opener, other in [(sessions.dialer, sessions.listener)] * 20 + [
+                (sessions.listener, sessions.dialer)
+            ] * 20:
+                mine = await opener.open("c")
+                await mine.send(b"x")
+                theirs = await other.accept()
+                assert await theirs.receive() == b"x"
+                await mine.aclose()
+                await theirs.aclose()
+                assert await read_all(mine) == []
+                assert await read_all(theirs) == []
+            for session in (sessions.dialer, sessions.listener):
+                await session.wait_idle()
+                while session._finished:
+                    await session._changed.wait()
+            assert sessions.dialer.carriers == 1
+
+
 async def test_a_session_whose_dialer_stays_away_expires() -> None:
     settings = Settings(linger=0.3)
     with anyio.fail_after(5):
