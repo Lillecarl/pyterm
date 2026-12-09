@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 
 import anyio
+import anyio.abc
 import pytest
 from conftest import MuxPair, a_mux_pair
+from h2.connection import ConnectionState
 from h2.errors import ErrorCodes
 
 from pywire import mux
-from pywire.mux import Settings
+from pywire.inproc import pipe
+from pywire.mux import Mux, Settings, Side
 
 
 async def test_a_reset_breaks_the_peers_stream(link: str) -> None:
@@ -44,6 +47,51 @@ async def test_a_close_after_both_eofs_delivers_what_was_queued(link: str) -> No
                 while True:
                     got += await far.receive()
             assert got == words
+
+
+class _HeldGoodbye(anyio.abc.ByteStream):
+    """A link that holds the mux's goodbye back until a lane has closed."""
+
+    def __init__(self, link: anyio.abc.ByteStream) -> None:
+        self.link = link
+        self.mux: Mux | None = None
+        self.saying_goodbye = anyio.Event()
+        self.lane_closed = anyio.Event()
+
+    async def send(self, item: bytes) -> None:
+        if self.mux is not None and self.mux._h2.state_machine.state is ConnectionState.CLOSED:
+            self.saying_goodbye.set()
+            await self.lane_closed.wait()
+        await self.link.send(item)
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        return await self.link.receive(max_bytes)
+
+    async def send_eof(self) -> None:
+        await self.link.send_eof()
+
+    async def aclose(self) -> None:
+        await self.link.aclose()
+
+
+async def test_a_lane_closed_while_its_mux_says_goodbye_closes_quietly() -> None:
+    """A mux's goodbye waits on the link, and another task may close a lane meanwhile, as an edge does."""
+    a, b, _ = pipe()
+    held = _HeldGoodbye(a)
+    with anyio.fail_after(5):
+        async with Mux.over(b, Side.LISTENER), anyio.create_task_group() as tasks:
+            async with Mux.over(held, Side.DIALER) as dialer:
+                held.mux = dialer
+                lane = await dialer.open("lane")
+
+                async def close_it() -> None:
+                    await held.saying_goodbye.wait()
+                    await lane.aclose()
+                    held.lane_closed.set()
+
+                tasks.start_soon(close_it)
+                # Settle the opening exchange, or the reader may fail the mux on it during the goodbye.
+                await dialer.ping()
 
 
 async def test_a_ping_goes_around_a_stalled_file(link: str) -> None:

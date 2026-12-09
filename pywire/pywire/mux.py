@@ -286,6 +286,8 @@ class Mux:
                     if mux._failure is None and not abandoned:
                         with anyio.move_on_after(mux.settings.linger):
                             await mux._drain()
+                        # Before the GOAWAY: a lane closed while it goes out would ask h2 to reset in its closed state.
+                        mux._fail(anyio.ClosedResourceError("the mux closed"))
                         with contextlib.suppress(h2.exceptions.ProtocolError):
                             mux._h2.close_connection()
                         with contextlib.suppress(*LINK_ERRORS), anyio.move_on_after(mux.settings.linger):
