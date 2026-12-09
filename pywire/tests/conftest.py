@@ -16,7 +16,7 @@ import anyio.abc
 import pytest
 from ssh_servers import SSHD, Connect, an_asyncssh_server, an_openssh_server
 
-from pywire import ssh, tunnel, websocket
+from pywire import edge, ssh, tunnel, websocket
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
@@ -286,14 +286,43 @@ async def an_nginx(where: str, timeout: str = "1h") -> AsyncIterator[str]:
 
 MessageKind = Literal["tunnel", "websocket"]
 
+SERVER: dict[MessageKind, type[tunnel.MessageServer]] = {
+    "tunnel": tunnel.TunnelServer,
+    "websocket": websocket.WebSocketServer,
+}
+BACK: dict[MessageKind, str] = {"tunnel": "back", "websocket": "ws"}
+"""The socket behind nginx's location for each kind, under `an_nginx`'s *where*."""
+
+
+def _dialing(kind: MessageKind, link: anyio.abc.ByteStream) -> AbstractAsyncContextManager[Mux]:
+    match kind:
+        case "tunnel":
+            return tunnel.dialing(link)
+        case "websocket":
+            return websocket.dialing(link, "localhost")
+
+
+def _a_dial(kind: MessageKind, path: str) -> Dial:
+    @asynccontextmanager
+    async def dial() -> AsyncIterator[Dialed]:
+        link = await anyio.connect_unix(path)
+        async with _dialing(kind, link) as mux:
+            yield Dialed(mux, link.aclose)
+
+    return dial
+
+
+async def _serve_arrivals(server: tunnel.MessageServer, serve: Serve, tasks: anyio.abc.TaskGroup) -> None:
+    async def run(arrival: AbstractAsyncContextManager[Mux]) -> None:
+        async with arrival as mux:
+            await serve(mux, mux._link.aclose)
+
+    while True:
+        tasks.start_soon(run, await server.accept())
+
 
 def a_message_network(kind: MessageKind, proxied: bool, timeout: str = "1h") -> Network:
     """Each dial is a tunnel call or a WebSocket on a unix socket of its own, straight to the server or through nginx."""
-    server_class = tunnel.TunnelServer if kind == "tunnel" else websocket.WebSocketServer
-    back = "back" if kind == "tunnel" else "ws"
-
-    def dialing(link: anyio.abc.ByteStream) -> AbstractAsyncContextManager[Mux]:
-        return tunnel.dialing(link) if kind == "tunnel" else websocket.dialing(link, "localhost")
 
     @asynccontextmanager
     async def make(serve: Serve) -> AsyncIterator[Dial]:
@@ -301,29 +330,58 @@ def a_message_network(kind: MessageKind, proxied: bool, timeout: str = "1h") -> 
             needs_nginx()
         with tempfile.TemporaryDirectory() as where:
             async with (
-                server_class.serving(await anyio.create_unix_listener(f"{where}/{back}")) as server,
+                SERVER[kind].serving(await anyio.create_unix_listener(f"{where}/{BACK[kind]}")) as server,
                 anyio.create_task_group() as tasks,
                 AsyncExitStack() as stack,
             ):
-                front = await stack.enter_async_context(an_nginx(where, timeout)) if proxied else f"{where}/{back}"
+                back = f"{where}/{BACK[kind]}"
+                front = await stack.enter_async_context(an_nginx(where, timeout)) if proxied else back
+                tasks.start_soon(_serve_arrivals, server, serve, tasks)
+                yield _a_dial(kind, front)
+                tasks.cancel_scope.cancel()
 
-                async def run(arrival: AbstractAsyncContextManager[Mux]) -> None:
-                    async with arrival as mux:
-                        await serve(mux, mux._link.aclose)
+    return make
 
-                async def arrivals() -> None:
-                    while True:
-                        tasks.start_soon(run, await server.accept())
 
-                tasks.start_soon(arrivals)
+@asynccontextmanager
+async def an_opener(kind: MessageKind, path: str) -> AsyncIterator[edge.Opener]:
+    """Opens streams of *kind* to *path*: tunnel calls on one link, or a WebSocket on a link each."""
+    match kind:
+        case "tunnel":
+            async with Mux.over(await anyio.connect_unix(path), Side.DIALER, tunnel.OUTER) as outer:
+                yield functools.partial(outer.open, tunnel.TUNNEL)
+        case "websocket":
 
-                @asynccontextmanager
-                async def dial() -> AsyncIterator[Dialed]:
-                    link = await anyio.connect_unix(front)
-                    async with dialing(link) as mux:
-                        yield Dialed(mux, link.aclose)
+            async def open_websocket() -> anyio.abc.ByteStream:
+                return await websocket.connecting(await anyio.connect_unix(path), "localhost")
 
-                yield dial
+            yield open_websocket
+
+
+def an_edge_network(down: MessageKind, proxied: bool) -> Network:
+    """Each dial is a *down* carrier to an edge, which carries it on as the other kind to the server.
+
+    Through nginx both hops cross it: the two kinds have a location each, so the
+    edge listens behind one and the server behind the other.
+    """
+    up: MessageKind = "websocket" if down == "tunnel" else "tunnel"
+
+    @asynccontextmanager
+    async def make(serve: Serve) -> AsyncIterator[Dial]:
+        if proxied:
+            needs_nginx()
+        with tempfile.TemporaryDirectory() as where:
+            async with (
+                SERVER[up].serving(await anyio.create_unix_listener(f"{where}/{BACK[up]}")) as server,
+                SERVER[down].serving(await anyio.create_unix_listener(f"{where}/{BACK[down]}")) as edge_server,
+                anyio.create_task_group() as tasks,
+                AsyncExitStack() as stack,
+            ):
+                front = await stack.enter_async_context(an_nginx(where)) if proxied else None
+                opener = await stack.enter_async_context(an_opener(up, front or f"{where}/{BACK[up]}"))
+                tasks.start_soon(edge.serve, edge_server, opener)
+                tasks.start_soon(_serve_arrivals, server, serve, tasks)
+                yield _a_dial(down, front or f"{where}/{BACK[down]}")
                 tasks.cancel_scope.cancel()
 
     return make
@@ -334,6 +392,11 @@ CARRIERS: dict[str, Network] = {
     **{
         f"{kind}-{way}": a_message_network(kind, proxied=way == "nginx")
         for kind in get_args(MessageKind)
+        for way in ("unix", "nginx")
+    },
+    **{
+        f"edge-{down}-{way}": an_edge_network(down, proxied=way == "nginx")
+        for down in get_args(MessageKind)
         for way in ("unix", "nginx")
     },
     "sockets-unix": _a_sockets_network,
