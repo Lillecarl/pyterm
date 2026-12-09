@@ -99,12 +99,42 @@ class RelayOverSSH(anyio.abc.ByteStreamConnectable):
         self.connection = connection
         self.command = shlex.join([python, "-m", "pywire.relay", path])
 
-    async def connect(self) -> SSHStream:
+    async def connect(self) -> RelayStream:
         try:
-            process = await self.connection.create_process(self.command, encoding=None, stderr=asyncssh.DEVNULL)
+            process = await self.connection.create_process(self.command, encoding=None)
         except SSH_ERRORS as exc:
             raise ConnectionRefusedError("no session for %s: %s" % (self.command, exc)) from exc
-        return SSHStream(process.stdout, process.stdin)
+        return RelayStream(process)
+
+
+class RelayStream(SSHStream):
+    """The relay's stdio. When its output ends with a failed exit, a read says why."""
+
+    REPORT_TIMEOUT = 2.0
+    """Seconds to wait for the exit status and stderr once the output ended."""
+
+    def __init__(self, process: asyncssh.SSHClientProcess[bytes]) -> None:
+        super().__init__(process.stdout, process.stdin)
+        self._process = process
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        try:
+            return await super().receive(max_bytes)
+        except anyio.EndOfStream, anyio.BrokenResourceError:
+            if (failure := await self._failure()) is not None:
+                raise anyio.BrokenResourceError(failure) from None
+            raise
+
+    async def _failure(self) -> str | None:
+        """What the relay said as it failed, or None for a clean exit or no answer."""
+        with anyio.move_on_after(self.REPORT_TIMEOUT):
+            completed = await self._process.wait()
+            if completed.exit_status == 0:
+                return None
+            stderr = completed.stderr
+            said = stderr.decode(errors="replace").strip() if isinstance(stderr, bytes) else ""
+            return "the relay exited with %s: %s" % (completed.exit_status, said or "no message")
+        return None
 
 
 class UnixListenerOverSSH(anyio.abc.Listener[anyio.abc.ByteStream]):

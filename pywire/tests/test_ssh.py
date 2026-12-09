@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import tempfile
 
 import anyio
@@ -9,7 +10,7 @@ from conftest import CARRIERS, Sever, a_closed_openssh_server
 from pywire.carrier import Carrier
 from pywire.mux import Mux
 from pywire.sockets import Sockets
-from pywire.ssh import UnixListenerOverSSH, UnixPathOverSSH
+from pywire.ssh import RelayOverSSH, UnixListenerOverSSH, UnixPathOverSSH
 
 
 @pytest.mark.parametrize(("network", "kind"), [("ssh-asyncssh", Sockets), ("ssh-openssh", Sockets), ("ssh-relay", Mux)])
@@ -31,3 +32,11 @@ async def test_a_closed_server_refuses_both_forwards() -> None:
                     await UnixPathOverSSH(connection, f"{where}/listener").connect()
             with pytest.raises(OSError, match="will not listen"):
                 await UnixListenerOverSSH.create(connection, f"{where}/back")
+
+
+async def test_a_relay_that_fails_says_why() -> None:
+    with anyio.fail_after(10), tempfile.TemporaryDirectory() as where:
+        async with a_closed_openssh_server() as connect, connect() as connection:
+            stream = await RelayOverSSH(connection, f"{where}/nobody", sys.executable).connect()
+            with pytest.raises(anyio.BrokenResourceError, match=r"exited with 1: pywire\.relay: .*No such file"):
+                await stream.receive()
