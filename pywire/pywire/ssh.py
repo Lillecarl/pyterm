@@ -31,6 +31,13 @@ SSH_ERRORS = (asyncssh.Error, asyncssh.ChannelListenError, OSError)
 """ChannelListenError, for a refused forward, derives from neither of the others."""
 
 
+class ForwardingRefused(ConnectionRefusedError):
+    """The server would not forward a socket either way, or the socket is not there.
+
+    OpenSSH answers both with the same reason code (serverloop.c), so they are one error.
+    """
+
+
 class SSHStream(anyio.abc.ByteStream):
     """One SSH channel, as an anyio byte stream."""
 
@@ -83,7 +90,7 @@ class UnixPathOverSSH(anyio.abc.ByteStreamConnectable):
         try:
             reader, writer = await self.connection.open_unix_connection(self.path)
         except SSH_ERRORS as exc:
-            raise ConnectionRefusedError("no channel to %s: %s" % (self.path, exc)) from exc
+            raise ForwardingRefused("no channel to %s: %s" % (self.path, exc)) from exc
         return SSHStream(reader, writer)
 
 
@@ -170,7 +177,7 @@ class UnixListenerOverSSH(anyio.abc.Listener[anyio.abc.ByteStream]):
         try:
             server = await connection.start_unix_server(handler, path)
         except SSH_ERRORS as exc:
-            raise OSError("the far side will not listen on %s: %s" % (path, exc)) from exc
+            raise ForwardingRefused("the far side will not listen on %s: %s" % (path, exc)) from exc
         return cls(server, (send, receive))
 
     async def accept(self) -> SSHStream:
@@ -217,9 +224,9 @@ async def dialing(
 ) -> AsyncIterator[Carrier]:
     """A carrier over *connection*: a lane per SSH channel if the server forwards, else the mux over the relay.
 
-    OpenSSH answers a refused streamlocal forward and a missing socket with the
-    same reason code, so either one sends the dialer to the relay. The refusal
-    then rides along as a note on whatever the relay raises.
+    Only `ForwardingRefused` sends the dialer to the relay: a forward that got
+    through and then failed, such as a slow greeting, is an error of its own.
+    The refusal rides along as a note on whatever the relay raises.
     """
     async with contextlib.AsyncExitStack() as stack:
         try:
@@ -231,7 +238,7 @@ async def dialing(
                     settings,
                 )
             )
-        except OSError as refused:
+        except ForwardingRefused as refused:
             try:
                 link = await RelayOverSSH(connection, far.mux, far.python).connect()
                 carrier = await stack.enter_async_context(mux.Mux.over(link, mux.Side.DIALER))
