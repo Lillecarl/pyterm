@@ -8,6 +8,7 @@
   openssh,
   nss_wrapper,
   runtimeShell,
+  nginx,
 }:
 let
   # The library has no repository of its own, so it takes the root's suite.
@@ -41,6 +42,7 @@ in
       PYWIRE_SSHD = "${openssh}/bin/sshd";
       PYWIRE_NSS_WRAPPER = "${nss_wrapper}/lib/libnss_wrapper.so";
       PYWIRE_LOGIN_SHELL = runtimeShell;
+      PYWIRE_NGINX = "${nginx}/bin/nginx";
     };
     setup = prepare;
     # A hang dumps its stacks at `faulthandler_timeout` and ends here, so

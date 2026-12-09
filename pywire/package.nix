@@ -16,6 +16,8 @@
   openssh,
   nss_wrapper,
   runtimeShell,
+  # The gRPC proxy a tunnel crosses in the tests, as a load balancer would be.
+  nginx,
 }:
 let
   package =
@@ -53,6 +55,7 @@ let
       openssh
       nss_wrapper
       runtimeShell
+      nginx
       ;
   };
 in

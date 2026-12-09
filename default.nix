@@ -213,7 +213,12 @@ let
     # ZeroMQ-style patterns on top. A placeholder name and no gate yet.
     pywire = final.callPackage (sources.pywire + "/package.nix") {
       inherit (ps) mkProject;
-      inherit (pkgs) ruff openssh nss_wrapper;
+      inherit (pkgs)
+        ruff
+        openssh
+        nss_wrapper
+        nginx
+        ;
     };
 
     # Plain imports made lazy at import time. The standard library alone,

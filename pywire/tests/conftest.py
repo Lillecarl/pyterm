@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import os
 import socket
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import anyio.abc
 import pytest
 from ssh_servers import SSHD, Connect, an_asyncssh_server, an_openssh_server
 
-from pywire import ssh
+from pywire import ssh, tunnel
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
@@ -216,8 +217,95 @@ def _an_ssh_network(server: Callable[[], AbstractAsyncContextManager[Connect]]) 
     return make
 
 
+NGINX = os.environ.get("PYWIRE_NGINX", "")
+
+NGINX_CONF = """
+daemon off;
+master_process off;
+pid {where}/nginx.pid;
+error_log stderr warn;
+events {{}}
+http {{
+    access_log off;
+    client_body_temp_path {where}/body;
+    proxy_temp_path {where}/proxy;
+    fastcgi_temp_path {where}/fastcgi;
+    uwsgi_temp_path {where}/uwsgi;
+    scgi_temp_path {where}/scgi;
+    client_max_body_size 0;
+    client_body_timeout 1h;
+    grpc_read_timeout 1h;
+    grpc_send_timeout 1h;
+    server {{
+        listen unix:{where}/front;
+        http2 on;
+        location / {{ grpc_pass grpc://unix:{where}/back; }}
+    }}
+}}
+"""
+
+
+@asynccontextmanager
+async def _an_nginx(where: str) -> AsyncIterator[str]:
+    """nginx as a gRPC proxy from `where/front` to `where/back`, configured as a deployment has to be."""
+    if not NGINX:
+        pytest.skip("PYWIRE_NGINX names no nginx; checks.pywire-unit sets it")
+    await anyio.Path(f"{where}/nginx.conf").write_text(NGINX_CONF.format(where=where))
+    command = [NGINX, "-e", "stderr", "-p", where, "-c", f"{where}/nginx.conf"]
+    async with await anyio.open_process(command, stdout=None, stderr=None) as nginx:
+        # nginx tells nobody when it listens, so knock until it answers.
+        with anyio.fail_after(10):
+            while True:
+                try:
+                    await (await anyio.connect_unix(f"{where}/front")).aclose()
+                    break
+                except OSError:
+                    await anyio.sleep(0.02)
+        try:
+            yield f"{where}/front"
+        finally:
+            nginx.terminate()
+
+
+def _a_tunnel_network(proxied: bool) -> Network:
+    """Each dial is a tunnel call on a unix socket of its own, straight to the server or through nginx."""
+
+    @asynccontextmanager
+    async def make(serve: Serve) -> AsyncIterator[Dial]:
+        with tempfile.TemporaryDirectory() as where:
+            async with (
+                tunnel.TunnelServer.serving(await anyio.create_unix_listener(f"{where}/back")) as server,
+                anyio.create_task_group() as tasks,
+                AsyncExitStack() as stack,
+            ):
+                front = await stack.enter_async_context(_an_nginx(where)) if proxied else f"{where}/back"
+
+                async def run(arrival: AbstractAsyncContextManager[Mux]) -> None:
+                    async with arrival as mux:
+                        await serve(mux, mux._link.aclose)
+
+                async def arrivals() -> None:
+                    while True:
+                        tasks.start_soon(run, await server.accept())
+
+                tasks.start_soon(arrivals)
+
+                @asynccontextmanager
+                async def dial() -> AsyncIterator[Dialed]:
+                    link = await anyio.connect_unix(front)
+                    async with tunnel.dialing(link) as mux:
+                        yield Dialed(mux, link.aclose)
+
+                yield dial
+                tasks.cancel_scope.cancel()
+
+    return make
+
+
 CARRIERS: dict[str, Network] = {
     **{f"mux-{link}": _a_mux_network(link) for link in LINKS},
+    "tunnel-unix": _a_tunnel_network(proxied=False),
+    "tunnel-nginx": _a_tunnel_network(proxied=True),
     "sockets-unix": _a_sockets_network,
     "ssh-asyncssh": _an_ssh_network(an_asyncssh_server),
     "ssh-openssh": _an_ssh_network(_an_openssh_server),
