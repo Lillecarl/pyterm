@@ -159,6 +159,13 @@ class Sockets:
                     await listener.aclose()
                     await carrier.close()
 
+    async def __aenter__(self) -> Sockets:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        with anyio.CancelScope(shield=True):
+            await self.close()
+
     async def close(self) -> None:
         """Stop accepting, close every lane, and drop the link, which closes the peer's side too."""
         self._closed = True
@@ -255,7 +262,7 @@ class SocketsServer:
                         await carrier.close()
 
     async def accept(self) -> Sockets:
-        """The next carrier a dialer announced. The caller closes it when done with it."""
+        """The next carrier a dialer announced. Its block, or `close`, closes it."""
         try:
             return await self._arrivals_receive.receive()
         except anyio.EndOfStream:

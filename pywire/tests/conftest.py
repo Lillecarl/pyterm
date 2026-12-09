@@ -129,11 +129,8 @@ async def _serving_arrivals(server: SocketsServer, serve: Serve) -> AsyncIterato
     async with anyio.create_task_group() as tasks:
 
         async def run(carrier: Sockets) -> None:
-            try:
+            async with carrier:
                 await serve(carrier, carrier.close)
-            finally:
-                with anyio.CancelScope(shield=True):
-                    await carrier.close()
 
         async def arrivals() -> None:
             while True:

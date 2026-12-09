@@ -16,6 +16,7 @@ The contract, which `tests/test_carrier.py` holds every carrier to:
 
 from __future__ import annotations
 
+from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
 import anyio.abc
@@ -33,4 +34,12 @@ class Carrier(Protocol):
 
     async def accept(self) -> Lane:
         """The next lane the peer opened. Raises `BrokenResourceError` once the link is gone."""
+        ...
+
+
+class Arrivals(Protocol):
+    """What a listener takes: each carrier a dialer brings, to enter, use and leave."""
+
+    async def accept(self) -> AbstractAsyncContextManager[Carrier]:
+        """The next carrier, whose block closes it. Raises `BrokenResourceError` once the listener is gone."""
         ...

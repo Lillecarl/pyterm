@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 import random
+import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -11,9 +13,11 @@ import anyio
 import pytest
 from conftest import CARRIERS, Sever
 
-from pywire.carrier import Carrier
+from pywire.carrier import Arrivals, Carrier
+from pywire.mux import Mux, MuxArrivals, Side
 from pywire.session import Channel, Session, SessionLost, SessionServer, Settings
 from pywire.signal import Signal
+from pywire.sockets import Sockets, SocketsServer
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,3 +300,49 @@ async def test_a_listener_that_forgot_the_session_ends_it() -> None:
             with pytest.raises(SessionLost, match="forgot"):
                 while True:
                     await channel.receive()
+
+
+@pytest.mark.parametrize("kind", ["sockets", "mux"])
+async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
+    """A server that takes carriers from a listener carries a session across a lost one, and ends with the listener."""
+    with anyio.fail_after(10), tempfile.TemporaryDirectory() as where:
+        path, names = f"{where}/listener", itertools.count()
+        server = SessionServer()
+        severs: list[Sever] = []
+
+        @asynccontextmanager
+        async def arrivals() -> AsyncIterator[Arrivals]:
+            listener = await anyio.create_unix_listener(path)
+            if kind == "sockets":
+                async with SocketsServer.serving(listener, anyio.UNIXConnectable) as sockets:
+                    yield sockets
+            else:
+                async with listener:
+                    yield MuxArrivals(listener)
+
+        @asynccontextmanager
+        async def redial() -> AsyncIterator[Carrier]:
+            if kind == "sockets":
+                back = f"{where}/back-{next(names)}"
+                async with Sockets.dialing(
+                    await anyio.create_unix_listener(back), anyio.UNIXConnectable(path), back
+                ) as carrier:
+                    severs.append(carrier.close)
+                    yield carrier
+            else:
+                async with Mux.over(await anyio.connect_unix(path), Side.DIALER) as mux:
+                    severs.append(mux._link.aclose)
+                    yield mux
+
+        async with anyio.create_task_group() as tasks:
+            async with arrivals() as listener:
+                tasks.start_soon(server.serve_all, listener)
+                async with Session.dialing(redial) as dialer:
+                    near = await dialer.open("c")
+                    await near.send(b"before")
+                    far = await (await server.accept()).accept()
+                    assert await far.receive() == b"before"
+                    await severs[-1]()
+                    await near.send(b"after")
+                    assert await far.receive() == b"after"
+                    assert dialer.carriers == 2

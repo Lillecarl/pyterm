@@ -27,7 +27,7 @@ import os
 import time
 from collections import deque
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Final
 
@@ -439,3 +439,18 @@ class Mux:
         self._outgoing.fire()
         self._flushed.fire()
         self._room.fire()
+
+
+class MuxArrivals:
+    """Each connection a listener takes becomes a carrier, with the mux over it."""
+
+    def __init__(self, listener: anyio.abc.Listener[anyio.abc.ByteStream], settings: Settings | None = None) -> None:
+        self._listener = listener
+        self._settings = settings
+
+    async def accept(self) -> AbstractAsyncContextManager[Mux]:
+        try:
+            link = await self._listener.accept()
+        except anyio.ClosedResourceError:
+            raise anyio.BrokenResourceError("the listener closed") from None
+        return Mux.over(link, Side.LISTENER, self._settings)

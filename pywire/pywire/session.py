@@ -29,7 +29,7 @@ import anyio.lowlevel
 import msgspec
 from anyio.streams.buffered import BufferedByteReceiveStream
 
-from pywire.carrier import Carrier, Lane
+from pywire.carrier import Arrivals, Carrier, Lane
 from pywire.framing import FramingError, frame, read_message
 from pywire.signal import Signal
 
@@ -514,6 +514,21 @@ class SessionServer:
 
     async def accept(self) -> Session:
         return await self._accept_receive.receive()
+
+    async def serve_all(self, arrivals: Arrivals) -> None:
+        """Serve every carrier that arrives, each until it fails, then close it. Returns when the listener is gone."""
+        async with anyio.create_task_group() as tasks:
+            while True:
+                try:
+                    arrival = await arrivals.accept()
+                except anyio.BrokenResourceError:
+                    return
+                tasks.start_soon(self._serve_arrival, arrival)
+
+    async def _serve_arrival(self, arrival: AbstractAsyncContextManager[Carrier]) -> None:
+        with contextlib.suppress(*CARRIER_ERRORS):
+            async with arrival as carrier:
+                await self.serve(carrier)
 
     async def serve(self, carrier: Carrier) -> None:
         """Run whichever session the dialer names over *carrier*, until the carrier fails."""
