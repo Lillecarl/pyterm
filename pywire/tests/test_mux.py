@@ -6,8 +6,10 @@ import os
 
 import anyio
 import pytest
-from conftest import a_mux_pair
+from conftest import MuxPair, a_mux_pair
+from h2.errors import ErrorCodes
 
+from pywire import mux
 from pywire.mux import Settings
 
 
@@ -64,6 +66,36 @@ async def test_the_listener_opens_lanes_on_calls_the_dialer_opened(link: str) ->
                     await near.receive()
                 with pytest.raises(anyio.EndOfStream):
                     await far.receive()
+
+
+async def _reset_spares(pair: MuxPair) -> None:
+    """Do what a proxy's idle timeout does to the listener's spares, and wait until the dialer has read it."""
+    await pair.listener.open("first")
+    await pair.listener.ping()
+    for ident in pair.listener._spares:
+        pair.listener._reset(ident, ErrorCodes.CANCEL)
+    pair.listener._spares.clear()
+    await pair.listener.ping()
+
+
+async def test_a_spare_reset_after_a_while_is_replaced(link: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mux, "SPARE_MIN_LIFE", 0.0)
+    with anyio.fail_after(5):
+        async with a_mux_pair(link, Settings(spares=2)) as pair:
+            await _reset_spares(pair)
+            opened = [await pair.listener.open(f"l{i}") for i in range(3)]
+            assert [(await pair.dialer.accept()).label for _ in range(4)] == ["first", "l0", "l1", "l2"]
+            assert opened
+
+
+async def test_a_spare_reset_at_once_stops_the_spares(link: str) -> None:
+    with anyio.fail_after(5):
+        async with a_mux_pair(link, Settings(spares=2)) as pair:
+            await _reset_spares(pair)
+            await pair.dialer.ping()
+            with anyio.move_on_after(0.3):
+                await pair.listener.open("never")
+                pytest.fail("the listener found a spare the dialer should not have opened")
 
 
 async def test_a_cut_link_breaks_every_stream_open_and_accept() -> None:

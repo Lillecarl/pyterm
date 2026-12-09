@@ -66,6 +66,8 @@ OPENED: Final = [(b":status", b"200"), CONTENT_TYPE]
 FINISHED: Final = [(b"grpc-status", b"0")]
 SPARE_PATH: Final = b"/pywire.Mux/Spare"
 LABEL_HEADER: Final = b"pywire-label"
+SPARE_MIN_LIFE: Final = 1.0
+"""Seconds a spare lives before a reset of it is replaced. A peer that resets one sooner refuses spares."""
 
 
 def _request(path: bytes) -> list[tuple[bytes, bytes]]:
@@ -221,10 +223,10 @@ class Mux:
         """Lanes the peer opened that this side reset, for want of room."""
         self._link = link
         self._side = side
-        self._parked: set[int] = set()
-        """The dialer's spare calls that the listener has not answered."""
+        self._parked: dict[int, float] = {}
+        """The dialer's spare calls that the listener has not answered, with when each was opened."""
         self._parking = side is Side.DIALER
-        """The dialer offers spares. Off once the peer answers one without a label."""
+        """The dialer offers spares. Off once the peer answers one without a label, or resets one at once."""
         self._spares: deque[int] = deque()
         """The listener's spare calls, oldest first."""
         self._spare = Signal()
@@ -324,7 +326,7 @@ class Mux:
         ):
             ident = self._h2.get_next_available_stream_id()
             self._h2.send_headers(ident, _request(SPARE_PATH))
-            self._parked.add(ident)
+            self._parked[ident] = time.monotonic()
             self._wake()
 
     async def accept(self) -> MuxStream:
@@ -468,7 +470,8 @@ class Mux:
                     if stream._eof_sent:
                         self._forget(stream)
             case h2.events.StreamReset(stream_id=ident, error_code=code):
-                self._parked.discard(ident)
+                if (parked := self._parked.pop(ident, None)) is not None:
+                    self._lost_spare(parked)
                 with contextlib.suppress(ValueError):
                     self._spares.remove(ident)
                 if (stream := self._streams.get(ident)) is not None:
@@ -504,9 +507,15 @@ class Mux:
         message = unquote(headers.get(b"grpc-message", b"").decode("ascii", errors="replace"))
         stream._break(anyio.BrokenResourceError(f"grpc-status {status.decode()}: {message}"), discard=False)
 
+    def _lost_spare(self, parked: float) -> None:
+        """Replace a spare that something reset, such as a proxy's idle timeout. One reset at once is a refusal."""
+        if time.monotonic() - parked < SPARE_MIN_LIFE:
+            self._parking = False
+        self._park()
+
     def _answered(self, ident: int, headers: dict[bytes, bytes]) -> None:
         """The listener answered a spare call: with a label it opened a lane; without one it knows no spares."""
-        self._parked.discard(ident)
+        del self._parked[ident]
         label = headers.get(LABEL_HEADER)
         if label is None:
             self._parking = False
