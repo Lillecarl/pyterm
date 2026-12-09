@@ -5,6 +5,9 @@
   callPackage,
   testSources,
   ruff,
+  openssh,
+  nss_wrapper,
+  runtimeShell,
 }:
 let
   # The library has no repository of its own, so it takes the root's suite.
@@ -26,8 +29,19 @@ in
 {
   unit = suite {
     name = "pywire-unit";
-    inputs = [ testEnv ];
-    env = { inherit selection; };
+    inputs = [
+      testEnv
+      openssh
+    ];
+    env = {
+      inherit selection;
+      # A real sshd, by absolute path, which sshd insists on; and the user
+      # database it reads, since the sandbox gives every uid the shell
+      # `/noshell`, which sshd refuses.
+      PYWIRE_SSHD = "${openssh}/bin/sshd";
+      PYWIRE_NSS_WRAPPER = "${nss_wrapper}/lib/libnss_wrapper.so";
+      PYWIRE_LOGIN_SHELL = runtimeShell;
+    };
     setup = prepare;
     # A hang dumps its stacks at `faulthandler_timeout` and ends here, so
     # the run keeps the dump.

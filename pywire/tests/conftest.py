@@ -9,11 +9,13 @@ from dataclasses import dataclass
 import anyio
 import anyio.abc
 import pytest
+from ssh_servers import SSHD, Connect, an_asyncssh_server, an_openssh_server
 
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
 from pywire.sockets import Sockets
+from pywire.ssh import UnixListenerOverSSH, UnixPathOverSSH
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,9 +87,45 @@ async def _a_sockets_pair() -> AsyncIterator[Pair]:
             yield Pair(dialer, listener, dialer.close)
 
 
+@asynccontextmanager
+async def _an_openssh_server() -> AsyncIterator[Connect]:
+    if not SSHD:
+        pytest.skip("PYWIRE_SSHD names no sshd; checks.pywire-unit sets it")
+    with tempfile.TemporaryDirectory() as where:
+        async with an_openssh_server(anyio.Path(where)) as connect:
+            yield connect
+
+
+def _an_ssh_carrier(
+    server: Callable[[], AbstractAsyncContextManager[Connect]],
+) -> Callable[[], AbstractAsyncContextManager[Pair]]:
+    """The dialer reaches the listener's socket through SSH; the listener's lanes come back through a forward."""
+
+    @asynccontextmanager
+    async def make() -> AsyncIterator[Pair]:
+        async with server() as connect, connect() as connection:
+            with tempfile.TemporaryDirectory() as where:
+                far, back = f"{where}/listener", f"{where}/back"
+                async with (
+                    Sockets.serving(await anyio.create_unix_listener(far), anyio.UNIXConnectable(back)) as listener,
+                    Sockets.serving(
+                        await UnixListenerOverSSH.create(connection, back), UnixPathOverSSH(connection, far)
+                    ) as dialer,
+                ):
+
+                    async def sever() -> None:
+                        connection.abort()
+
+                    yield Pair(dialer, listener, sever)
+
+    return make
+
+
 CARRIERS: dict[str, Callable[[], AbstractAsyncContextManager[Pair]]] = {
     **{f"mux-{link}": _a_mux_carrier(link) for link in LINKS},
     "sockets-unix": _a_sockets_pair,
+    "ssh-asyncssh": _an_ssh_carrier(an_asyncssh_server),
+    "ssh-openssh": _an_ssh_carrier(_an_openssh_server),
 }
 
 

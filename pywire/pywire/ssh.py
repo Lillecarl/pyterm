@@ -1,0 +1,139 @@
+"""Lanes as SSH channels: each lane is a channel to a Unix socket.
+
+The dialer opens a lane with a direct-streamlocal channel to the far side's
+socket (`UnixPathOverSSH`). The far side opens one by connecting to a socket
+the dialer forwards back with streamlocal-forward (`UnixListenerOverSSH`).
+OpenSSH allows both by default (`AllowStreamLocalForwarding yes`), and
+`MaxSessions` does not count them: it counts session channels only.
+
+SSH gives each channel its own window, so a lane nobody reads stops only
+itself. `Sockets` does the rest; this module adapts asyncssh's streams.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Callable
+from typing import Any
+
+import anyio
+import anyio.abc
+import anyio.lowlevel
+import asyncssh
+
+SSH_ERRORS = (asyncssh.Error, OSError)
+
+
+class SSHStream(anyio.abc.ByteStream):
+    """One SSH channel, as an anyio byte stream."""
+
+    def __init__(self, reader: asyncssh.SSHReader[bytes], writer: asyncssh.SSHWriter[bytes]) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._closed = False
+
+    async def send(self, item: bytes) -> None:
+        if self._closed:
+            raise anyio.ClosedResourceError
+        try:
+            self._writer.write(item)
+            await self._writer.drain()
+        except SSH_ERRORS as exc:
+            raise anyio.BrokenResourceError from exc
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        if self._closed:
+            raise anyio.ClosedResourceError
+        try:
+            data = await self._reader.read(max_bytes)
+        except SSH_ERRORS as exc:
+            raise anyio.BrokenResourceError from exc
+        if not data:
+            raise anyio.EndOfStream
+        return data
+
+    async def send_eof(self) -> None:
+        await anyio.lowlevel.checkpoint()
+        try:
+            self._writer.write_eof()
+        except SSH_ERRORS as exc:
+            raise anyio.BrokenResourceError from exc
+
+    async def aclose(self) -> None:
+        await anyio.lowlevel.checkpoint()
+        self._closed = True
+        self._writer.close()
+
+
+class UnixPathOverSSH(anyio.abc.ByteStreamConnectable):
+    """A Unix socket on the far side of an SSH connection."""
+
+    def __init__(self, connection: asyncssh.SSHClientConnection, path: str) -> None:
+        self.connection = connection
+        self.path = path
+
+    async def connect(self) -> SSHStream:
+        try:
+            reader, writer = await self.connection.open_unix_connection(self.path)
+        except SSH_ERRORS as exc:
+            raise ConnectionRefusedError("no channel to %s: %s" % (self.path, exc)) from exc
+        return SSHStream(reader, writer)
+
+
+class UnixListenerOverSSH(anyio.abc.Listener[anyio.abc.ByteStream]):
+    """A Unix socket the far side listens on, whose connections come back as SSH channels.
+
+    OpenSSH leaves the socket file behind (`StreamLocalBindUnlink no`), so a
+    path serves one listener: name a fresh one each time.
+    """
+
+    def __init__(
+        self,
+        server: asyncssh.SSHListener,
+        arrivals: tuple[anyio.abc.ObjectSendStream[SSHStream], anyio.abc.ObjectReceiveStream[SSHStream]],
+    ) -> None:
+        self._server = server
+        self._send, self._arrived = arrivals
+
+    @classmethod
+    async def create(
+        cls, connection: asyncssh.SSHClientConnection, path: str, backlog: int = 64
+    ) -> UnixListenerOverSSH:
+        send, receive = anyio.create_memory_object_stream[SSHStream](backlog)
+
+        def arrive(reader: asyncssh.SSHReader[bytes], writer: asyncssh.SSHWriter[bytes]) -> None:
+            try:
+                send.send_nowait(SSHStream(reader, writer))
+            except anyio.WouldBlock, anyio.ClosedResourceError:
+                writer.close()
+
+        def handler() -> Callable[[asyncssh.SSHReader[bytes], asyncssh.SSHWriter[bytes]], None]:
+            return arrive
+
+        try:
+            server = await connection.start_unix_server(handler, path)
+        except SSH_ERRORS as exc:
+            raise OSError("the far side will not listen on %s: %s" % (path, exc)) from exc
+        return cls(server, (send, receive))
+
+    async def accept(self) -> SSHStream:
+        try:
+            return await self._arrived.receive()
+        except anyio.EndOfStream:
+            raise anyio.ClosedResourceError from None
+
+    async def serve(
+        self,
+        handler: Callable[[anyio.abc.ByteStream], Any],  # Any: anyio's own signature
+        task_group: anyio.abc.TaskGroup | None = None,
+    ) -> None:
+        async with contextlib.AsyncExitStack() as stack:
+            if task_group is None:
+                task_group = await stack.enter_async_context(anyio.create_task_group())
+            while True:
+                task_group.start_soon(handler, await self.accept())
+
+    async def aclose(self) -> None:
+        await anyio.lowlevel.checkpoint()
+        self._send.close()
+        self._server.close()

@@ -11,6 +11,11 @@
   callPackage,
   # The linter and formatter that the `ruff` check runs.
   ruff,
+  # The server the SSH carrier tests dial, and what lets it take the
+  # sandbox's user, whose shell does not exist.
+  openssh,
+  nss_wrapper,
+  runtimeShell,
 }:
 let
   package =
@@ -41,7 +46,14 @@ let
   testEnv = mkVirtualEnv "pywire-test-env" { pywire = [ "test" ]; };
 
   checks = callPackage ./nix/checks.nix {
-    inherit testEnv testSources ruff;
+    inherit
+      testEnv
+      testSources
+      ruff
+      openssh
+      nss_wrapper
+      runtimeShell
+      ;
   };
 in
 package
