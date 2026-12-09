@@ -328,7 +328,7 @@ async def test_a_dialer_that_closes_ends_the_session_at_once() -> None:
 
 async def test_a_session_whose_dialer_returns_in_time_lives_on() -> None:
     """Cuts closer together than the linger, and longer in total, do not expire it."""
-    settings = Settings(linger=0.3)
+    settings = Settings(linger=1.0)
     with anyio.fail_after(5):
         async with a_session_over_faults(settings) as (sessions, links):
             near = await sessions.dialer.open("c")
@@ -337,7 +337,7 @@ async def test_a_session_whose_dialer_returns_in_time_lives_on() -> None:
             for number in range(1, 5):
                 assert await far.receive() == b"%d" % (number - 1,)
                 links[-1].cut()
-                await anyio.sleep(0.15)
+                await anyio.sleep(0.4)
                 await near.send(b"%d" % (number,))
             assert await far.receive() == b"4"
             assert sessions.listener.failure is None

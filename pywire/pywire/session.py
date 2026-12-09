@@ -8,9 +8,12 @@ any number of lost carriers.
 
 On each carrier the dialer first opens a control lane and sends `Hello`; the
 listener answers with its own. Acks travel on the control lane, never behind
-data a peer is not reading. Each channel has a lane of its own, which starts
-with `Attach` and then carries numbered `Data` and one `End`. Only the side
-that opened a channel attaches it again on a new carrier.
+data a peer is not reading. So do `Forgot` for a channel done with, `Ping`
+when a heartbeat passed with nothing else to say, and the dialer's `Bye`.
+
+Each channel has a lane of its own, which starts with `Attach` and then
+carries numbered `Data` and one `End`. Only the side that opened a channel
+attaches it again on a new carrier.
 """
 
 from __future__ import annotations
@@ -122,7 +125,7 @@ class Settings:
     """The first wait before a redial; it doubles up to `redial_delay_max`."""
     redial_delay_max: float = 2.0
     linger: float = 30.0
-    """Seconds the dialer goes on redialing before the session is lost."""
+    """Seconds the dialer goes on redialing, and the listener waits for it, before the session is lost."""
     heartbeat: float = 5.0
     """Seconds of silence on the control lane after which a side sends `Ping`."""
     heartbeat_timeout: float = 20.0
