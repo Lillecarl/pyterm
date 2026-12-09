@@ -113,6 +113,7 @@ let
     sources.deferimport
     sources.ptkhx
     sources.fairclock
+    sources.zmqlab
   ];
 
   /**
@@ -145,6 +146,7 @@ let
     "deferimport"
     "ptkhx"
     "fairclock"
+    "zmqlab"
     "maturin"
   ];
 
@@ -193,6 +195,13 @@ let
     fairclock = final.callPackage (sources.fairclock + "/package.nix") {
       inherit (ps) mkProject;
       inherit (pkgs) ruff;
+    };
+
+    # A lab: a fake pymux that holds only its messaging, on ZeroMQ. No
+    # repository of its own and no gate.
+    zmqlab = final.callPackage (sources.zmqlab + "/package.nix") {
+      inherit (ps) mkProject;
+      inherit (pkgs) ruff openssh;
     };
 
     # Plain imports made lazy at import time. The standard library alone,
@@ -480,6 +489,7 @@ let
         deferimport
         ptkhx
         fairclock
+        zmqlab
         pymux-ai
         ;
 
@@ -643,6 +653,8 @@ rec {
 
   fairclock = default.fairclock;
 
+  zmqlab = default.zmqlab;
+
   # pymux's AI plugins, for `pymux.withPlugins`; reached here for its checks.
   pymux-ai = default.pymux-ai;
 
@@ -706,6 +718,8 @@ rec {
         "pymux-theme-pictures"
         "pymux-wire"
         "pyte-roaming"
+        "zmqlab-unit"
+        "zmqlab-ruff"
       ];
     };
   };
@@ -965,6 +979,9 @@ rec {
     # Fair deadlines on every front end, on an idle machine and a crowded CPU.
     fairclock-unit = fairclock.checks.unit;
     fairclock-ruff = fairclock.checks.ruff;
+    # The ZeroMQ lab. Not a gate: `checks.all` leaves both out.
+    zmqlab-unit = zmqlab.checks.unit;
+    zmqlab-ruff = zmqlab.checks.ruff;
     # The Claude Code encourager with a model that answers from a list.
     pymux-ai-unit = pymux-ai.checks.unit;
     pymux-ai-ruff = pymux-ai.checks.ruff;
