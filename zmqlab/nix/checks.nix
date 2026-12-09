@@ -44,7 +44,9 @@ in
       ZMQLAB_LOGIN_SHELL = runtimeShell;
     };
     setup = prepare;
-  } "python -m pytest $selection -q -p no:cacheprovider";
+    # The whole suite takes about fifteen seconds. A hang dumps its stacks
+    # at `faulthandler_timeout` and ends here, so the run keeps the dump.
+  } "timeout 120 python -m pytest $selection -q -p no:cacheprovider";
 
   ruff = suite {
     name = "zmqlab-ruff";
