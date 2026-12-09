@@ -335,6 +335,9 @@ class Connection:
                     with contextlib.suppress(ValueError):
                         self._sending.remove(lane)
                     lane._stop(anyio.BrokenResourceError("the peer stopped reading lane %d: %#x" % (ident, code)))
+                    # A lane closed with a goodbye waits for the writer to send its EOF, which now never goes.
+                    if lane._closed:
+                        self._forget(lane)
             case ConnectionIdIssued(connection_id=cid):
                 self._route(cid)
             case ConnectionIdRetired(connection_id=cid):
@@ -404,6 +407,7 @@ class Connection:
                 continue
             self._idle = True
             self._flushed.fire()
+            self._unsent()
             timer = self._quic.get_timer()
             ping_at = self._last_sent + self.settings.keepalive
             wake_at = min(ping_at, math.inf if timer is None else timer)
@@ -421,6 +425,7 @@ class Connection:
                 self._last_sent = now
 
     def _unsent(self) -> bool:
+        """Whether QUIC holds bytes of any lane unsent. Forgets the streams it has sent all of."""
         self._written = {ident for ident in self._written if self._quic.get_stream_send_backlog(ident)}
         return bool(self._written)
 
