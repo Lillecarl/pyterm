@@ -25,6 +25,27 @@ async def test_a_reset_breaks_the_peers_stream(link: str) -> None:
                     await far.receive()
 
 
+async def test_a_close_after_both_eofs_delivers_what_was_queued(link: str) -> None:
+    """With both ends' EOFs queued or read, a close is a goodbye and not a reset: an edge closes this way."""
+    # More than one window, so most of it still waits in the outbox when the close comes.
+    words = b"last words" * 60_000
+    with anyio.fail_after(5):
+        async with a_mux_pair(link, Settings(send_buffer=len(words))) as pair:
+            near = await pair.dialer.open("goodbye")
+            far = await pair.listener.accept()
+            await far.send_eof()
+            with pytest.raises(anyio.EndOfStream):
+                await near.receive()
+            await near.send(words)
+            await near.send_eof()
+            await near.aclose()
+            got = b""
+            with pytest.raises(anyio.EndOfStream):
+                while True:
+                    got += await far.receive()
+            assert got == words
+
+
 async def test_a_ping_goes_around_a_stalled_file(link: str) -> None:
     with anyio.fail_after(10):
         async with a_mux_pair(link) as pair, anyio.create_task_group() as tasks:

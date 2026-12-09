@@ -195,9 +195,14 @@ class MuxStream(Lane):
         if self._closed:
             return
         self._closed = True
-        if not (self._eof_sent and self._eof_received) and self._failure is None:
-            self.mux._reset(self.ident, ErrorCodes.CANCEL)
-        self.mux._forget(self)
+        if self._eof_queued and self._eof_received and self._failure is None:
+            # A goodbye both ways, not a reset: the writer sends what is queued and the EOF, then forgets the stream.
+            if self._eof_sent:
+                self.mux._forget(self)
+        else:
+            if self._failure is None:
+                self.mux._reset(self.ident, ErrorCodes.CANCEL)
+            self.mux._forget(self)
         self._changed.fire()
 
     def _arrived(self, data: bytes) -> None:
