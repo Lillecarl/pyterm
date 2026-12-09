@@ -1,17 +1,20 @@
 """Many byte streams over one, on HTTP/2, for a transport with no streams of its own.
 
 `h2` does the framing, flow control, pings and resets; this module drives it
-with anyio. Each stream is a gRPC call, so a gRPC load balancer or proxy
-passes it: a POST with `te: trailers` and `content-type: application/grpc`,
-answered at once with status 200, and ended by the server with a
-`grpc-status` trailer. A lane the dialer opens is a call whose `:path` is
-`/` and the label.
+with anyio. Each stream is a gRPC call, so a real gRPC client or server can
+be the far end of a lane: a POST with `te: trailers` and `content-type:
+application/grpc`, answered at once with status 200, and ended by the server
+with a `grpc-status` trailer. A lane the dialer opens is a call whose `:path`
+is `/` and the label.
 
-Only the dialer opens streams, because a proxy passes only the ones its
-client opens. The dialer keeps a few spare calls to `SPARE_PATH` open, and
-the listener opens a lane by answering one with the label in `LABEL_HEADER`.
-A peer that answers a spare without a label, such as a plain gRPC server,
-gets no more spares.
+Only the dialer opens streams, as only an HTTP/2 client may. The dialer keeps
+a few spare calls to `SPARE_PATH` open, and the listener opens a lane by
+answering one with the label in `LABEL_HEADER`. A peer that answers a spare
+without a label, such as a plain gRPC server, gets no more spares.
+
+A gRPC load balancer passes each call but routes each on its own, so the
+lanes of one mux do not stay together behind it. A carrier that crosses one
+runs inside a single call: `pywire.tunnel`.
 
 Two choices differ from a web server:
 
