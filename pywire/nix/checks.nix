@@ -14,9 +14,11 @@ let
   # The library has no repository of its own, so it takes the root's suite.
   inherit (callPackage ../../nix/shared/suite.nix { }) suite;
 
-  # Narrow a run while hunting:
+  # Narrow a run while hunting. The shell splits the value, so quotes keep
+  # an argument whole:
   #
-  #     PYWIRE_TESTS=tests/test_mux.py nix build --file . checks.pywire-unit
+  #     PYWIRE_TESTS='tests/test_carrier.py -k "calls or http3"' \
+  #       nix build --file . checks.pywire-unit
   selection = builtins.getEnv "PYWIRE_TESTS";
 
   prepare = ''
@@ -47,7 +49,10 @@ in
     setup = prepare;
     # A hang dumps its stacks at `faulthandler_timeout` and ends here, so
     # the run keeps the dump.
-  } "timeout 120 python -m pytest $selection -q -p no:cacheprovider";
+  } ''
+    eval "set -- $selection"
+    timeout 120 python -m pytest "$@" -q -p no:cacheprovider
+  '';
 
   ruff = suite {
     name = "pywire-ruff";
