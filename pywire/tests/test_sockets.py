@@ -29,6 +29,34 @@ async def test_messages_come_back_whole_however_the_bytes_split() -> None:
                 await read_message(reader, 16)
 
 
+async def test_a_cancelled_read_loses_no_bytes() -> None:
+    """Reads cut short at every stage of a message, prefix included, still yield every message whole."""
+    with anyio.fail_after(5):
+        near, far, _ = pipe(capacity=3)
+        reader = BufferedByteReceiveStream(far)
+        messages = [b"m%d" % (number,) * 7 for number in range(20)]
+        got: list[bytes] = []
+        async with anyio.create_task_group() as tasks:
+
+            async def send() -> None:
+                for message in messages:
+                    await near.send(frame(message))
+                    await anyio.sleep(0.001)
+                await near.send_eof()
+
+            tasks.start_soon(send)
+            cancelled = 0
+            while True:
+                with anyio.move_on_after(0.0005) as scope:
+                    try:
+                        got.append(await read_message(reader, 1024))
+                    except anyio.EndOfStream:
+                        break
+                cancelled += scope.cancelled_caught
+        assert got == messages
+        assert cancelled > 0
+
+
 async def test_a_message_over_the_limit_is_refused() -> None:
     with anyio.fail_after(5):
         near, far, _ = pipe()
