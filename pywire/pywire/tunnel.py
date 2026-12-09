@@ -26,7 +26,7 @@ import anyio.lowlevel
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from pywire.framing import FramingError, frame, read_message
-from pywire.mux import LINK_ERRORS, Mux, MuxStream, Settings, Side
+from pywire.mux import LINK_ERRORS, Mux, Settings, Side
 
 TUNNEL: Final = "pywire.Mux/Tunnel"
 """The label, and so the gRPC method, of a tunnel call."""
@@ -39,15 +39,15 @@ OUTER: Final = Settings(spares=0)
 
 
 class Messages(anyio.abc.ByteStream):
-    """A lane's bytes as gRPC messages: each send is one message."""
+    """A stream's bytes as gRPC messages: each send is one message, in one send of *stream*."""
 
-    def __init__(self, lane: MuxStream) -> None:
-        self.lane = lane
-        self._reader = BufferedByteReceiveStream(lane)
+    def __init__(self, stream: anyio.abc.ByteStream) -> None:
+        self.stream = stream
+        self._reader = BufferedByteReceiveStream(stream)
         self._pending = b""
 
     async def send(self, item: bytes) -> None:
-        await self.lane.send(frame(item))
+        await self.stream.send(frame(item))
 
     async def receive(self, max_bytes: int = 65536) -> bytes:
         if not self._pending:
@@ -61,10 +61,10 @@ class Messages(anyio.abc.ByteStream):
         return data
 
     async def send_eof(self) -> None:
-        await self.lane.send_eof()
+        await self.stream.send_eof()
 
     async def aclose(self) -> None:
-        await self.lane.aclose()
+        await self.stream.aclose()
 
 
 @asynccontextmanager
@@ -75,23 +75,23 @@ async def dialing(link: anyio.abc.ByteStream, settings: Settings | None = None) 
             yield inner
 
 
-class TunnelServer:
-    """The listener's side: each tunnel call, on whichever connection it arrives, is a carrier."""
+class MessageServer:
+    """The listener's side of carriers whose mux travels as gRPC messages on some stream: a subclass finds the streams."""
 
     def __init__(self, settings: Settings | None) -> None:
         self.settings = settings
         self.refused = 0
-        """Calls reset because they were not tunnels, or because no one took them in time."""
-        self._arrivals_send, self._arrivals_receive = anyio.create_memory_object_stream[MuxStream](
+        """Streams closed because they were not carriers, or because no one took them in time."""
+        self._arrivals_send, self._arrivals_receive = anyio.create_memory_object_stream[anyio.abc.ByteStream](
             (settings or Settings()).pending_opens
         )
 
     @classmethod
     @asynccontextmanager
-    async def serving(
-        cls, listener: anyio.abc.Listener[anyio.abc.ByteStream], settings: Settings | None = None
-    ) -> AsyncIterator[TunnelServer]:
-        """Take connections on *listener* for the life of the block. *settings* are the tunnels' inner muxes'."""
+    async def serving[S: MessageServer](
+        cls: type[S], listener: anyio.abc.Listener[anyio.abc.ByteStream], settings: Settings | None = None
+    ) -> AsyncIterator[S]:
+        """Take connections on *listener* for the life of the block. *settings* are the carriers' muxes'."""
         server = cls(settings)
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(server._listen, listener, tasks)
@@ -104,12 +104,12 @@ class TunnelServer:
                     server._arrivals_send.close()
 
     async def accept(self) -> AbstractAsyncContextManager[Mux]:
-        """The next tunnel, as the carrier inside it, whose block closes it."""
+        """The next carrier that arrived, whose block closes it."""
         try:
-            call = await self._arrivals_receive.receive()
+            stream = await self._arrivals_receive.receive()
         except anyio.EndOfStream:
             raise anyio.BrokenResourceError("the server closed") from None
-        return Mux.over(Messages(call), Side.LISTENER, self.settings)
+        return Mux.over(Messages(stream), Side.LISTENER, self.settings)
 
     async def _listen(self, listener: anyio.abc.Listener[anyio.abc.ByteStream], tasks: anyio.abc.TaskGroup) -> None:
         try:
@@ -119,16 +119,28 @@ class TunnelServer:
             self._arrivals_send.close()
 
     async def _serve_link(self, link: anyio.abc.ByteStream) -> None:
+        raise NotImplementedError
+
+    async def _offer(self, stream: anyio.abc.ByteStream) -> None:
+        """Queue *stream* for `accept`, or close it if the queue is full or gone."""
+        try:
+            self._arrivals_send.send_nowait(stream)
+        except anyio.WouldBlock, anyio.ClosedResourceError:
+            self.refused += 1
+            await stream.aclose()
+
+
+class TunnelServer(MessageServer):
+    """Each tunnel call, on whichever connection it arrives, is a carrier."""
+
+    async def _serve_link(self, link: anyio.abc.ByteStream) -> None:
         # The outer mux lives as long as its link: a tunnel taken from it is a carrier until then.
         with contextlib.suppress(*LINK_ERRORS):
             async with Mux.over(link, Side.LISTENER, OUTER) as outer:
                 while True:
                     call = await outer.accept()
                     if call.label == TUNNEL:
-                        try:
-                            self._arrivals_send.send_nowait(call)
-                            continue
-                        except anyio.WouldBlock, anyio.ClosedResourceError:
-                            pass
-                    self.refused += 1
-                    await call.aclose()
+                        await self._offer(call)
+                    else:
+                        self.refused += 1
+                        await call.aclose()
