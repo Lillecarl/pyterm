@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import socket
+import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ import pytest
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
+from pywire.sockets import Sockets
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +29,7 @@ class Pair:
     dialer: Carrier
     listener: Carrier
     sever: Callable[[], Awaitable[None]]
-    """Drop the dialer's link without a goodbye."""
+    """Drop the dialer's link, or every lane it holds, without a goodbye."""
 
 
 async def _inproc() -> tuple[anyio.abc.ByteStream, anyio.abc.ByteStream, Faults | None]:
@@ -72,8 +74,20 @@ def _a_mux_carrier(link: str) -> Callable[[], AbstractAsyncContextManager[Pair]]
     return make
 
 
+@asynccontextmanager
+async def _a_sockets_pair() -> AsyncIterator[Pair]:
+    with tempfile.TemporaryDirectory() as where:
+        near, far = f"{where}/dialer", f"{where}/listener"
+        async with (
+            Sockets.serving(await anyio.create_unix_listener(near), anyio.UNIXConnectable(far)) as dialer,
+            Sockets.serving(await anyio.create_unix_listener(far), anyio.UNIXConnectable(near)) as listener,
+        ):
+            yield Pair(dialer, listener, dialer.close)
+
+
 CARRIERS: dict[str, Callable[[], AbstractAsyncContextManager[Pair]]] = {
-    f"mux-{link}": _a_mux_carrier(link) for link in LINKS
+    **{f"mux-{link}": _a_mux_carrier(link) for link in LINKS},
+    "sockets-unix": _a_sockets_pair,
 }
 
 

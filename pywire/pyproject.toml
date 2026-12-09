@@ -7,10 +7,11 @@ name = "pywire"
 version = "0.1"
 description = "Streams over any reliable transport, and messaging patterns on top."
 requires-python = ">=3.14"
-dependencies = ["anyio", "h2"]
+dependencies = ["anyio", "h2", "msgspec"]
 
 [project.optional-dependencies]
-test = ["pytest"]
+ssh = ["asyncssh"]
+test = ["pytest", "asyncssh"]
 
 [build-system]
 requires = ["hatchling"]

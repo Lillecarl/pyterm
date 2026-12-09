@@ -133,7 +133,7 @@ async def test_closing_a_lane_early_ends_the_peers_reading(carrier: str) -> None
                     await far.receive()
 
 
-async def test_a_lost_link_ends_the_peers_lanes_and_accept(carrier: str) -> None:
+async def test_a_lost_link_ends_the_peers_lanes(carrier: str) -> None:
     with anyio.fail_after(5):
         async with a_pair(carrier) as pair:
             near = await pair.dialer.open("s")
@@ -143,5 +143,3 @@ async def test_a_lost_link_ends_the_peers_lanes_and_accept(carrier: str) -> None
             await pair.sever()
             with pytest.raises((anyio.BrokenResourceError, anyio.EndOfStream)):
                 await far.receive()
-            with pytest.raises(anyio.BrokenResourceError):
-                await pair.listener.accept()

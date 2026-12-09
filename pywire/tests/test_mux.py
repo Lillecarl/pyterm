@@ -45,7 +45,7 @@ async def test_opens_past_the_pending_limit_are_refused(link: str) -> None:
             assert (await pair.listener.accept()).label == "s0"
 
 
-async def test_a_cut_link_breaks_every_stream_and_open() -> None:
+async def test_a_cut_link_breaks_every_stream_open_and_accept() -> None:
     with anyio.fail_after(5):
         async with a_mux_pair("inproc") as pair:
             assert pair.faults is not None
@@ -59,6 +59,8 @@ async def test_a_cut_link_breaks_every_stream_and_open() -> None:
                 await far.receive()
             with pytest.raises(anyio.BrokenResourceError):
                 await pair.dialer.open("t")
+            with pytest.raises(anyio.BrokenResourceError):
+                await pair.listener.accept()
 
 
 async def test_a_stalled_link_delivers_in_order_once_it_resumes() -> None:
