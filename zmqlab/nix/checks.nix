@@ -6,6 +6,8 @@
   testSources,
   ruff,
   openssh,
+  nss_wrapper,
+  runtimeShell,
 }:
 let
   # The lab has no repository of its own, so it takes the root's suite.
@@ -31,7 +33,16 @@ in
       testEnv
       openssh
     ];
-    env = { inherit selection; };
+    env = {
+      inherit selection;
+      # A real sshd for the backhaul, by absolute path, which sshd insists
+      # on; the user database it reads, since the sandbox gives every uid
+      # the shell `/noshell`, which sshd refuses. pymux's openssh check
+      # found both.
+      ZMQLAB_SSHD = "${openssh}/bin/sshd";
+      ZMQLAB_NSS_WRAPPER = "${nss_wrapper}/lib/libnss_wrapper.so";
+      ZMQLAB_LOGIN_SHELL = runtimeShell;
+    };
     setup = prepare;
   } "python -m pytest $selection -q -p no:cacheprovider";
 

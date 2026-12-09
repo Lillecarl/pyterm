@@ -201,7 +201,7 @@ let
     # repository of its own and no gate.
     zmqlab = final.callPackage (sources.zmqlab + "/package.nix") {
       inherit (ps) mkProject;
-      inherit (pkgs) ruff openssh;
+      inherit (pkgs) ruff openssh nss_wrapper;
     };
 
     # Plain imports made lazy at import time. The standard library alone,
