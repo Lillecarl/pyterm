@@ -73,23 +73,24 @@ SPARE_MIN_LIFE: Final = 1.0
 """Seconds a spare lives before a reset of it is replaced. A peer that resets one sooner refuses spares."""
 
 
-def _request(path: bytes) -> list[tuple[bytes, bytes]]:
+def request(path: bytes, scheme: bytes = b"http", authority: bytes = b"pywire") -> list[tuple[bytes, bytes]]:
+    """The headers of a gRPC call to *path*."""
     return [
         (b":method", b"POST"),
-        (b":scheme", b"http"),
-        (b":authority", b"pywire"),
+        (b":scheme", scheme),
+        (b":authority", authority),
         (b":path", path),
         (b"te", b"trailers"),
         CONTENT_TYPE,
     ]
 
 
-def _encode_label(label: str) -> bytes:
+def encode_label(label: str) -> bytes:
     """A label as a header value: percent-encoded, with `/` kept so a label can name a gRPC method."""
     return quote(label, safe="/").encode()
 
 
-def _decode_label(value: bytes) -> str:
+def decode_label(value: bytes) -> str:
     return unquote(value.decode("ascii", errors="replace"))
 
 
@@ -311,7 +312,7 @@ class Mux:
                 break
             await self._room.wait()
         ident = self._h2.get_next_available_stream_id()
-        self._h2.send_headers(ident, _request(b"/" + _encode_label(label)))
+        self._h2.send_headers(ident, request(b"/" + encode_label(label)))
         stream = self._streams[ident] = MuxStream(self, ident, label)
         self._wake()
         return stream
@@ -323,7 +324,7 @@ class Mux:
                 break
             await self._spare.wait()
         ident = self._spares.popleft()
-        self._h2.send_headers(ident, [*OPENED, (LABEL_HEADER, _encode_label(label))])
+        self._h2.send_headers(ident, [*OPENED, (LABEL_HEADER, encode_label(label))])
         stream = self._streams[ident] = MuxStream(self, ident, label)
         self._wake()
         return stream
@@ -337,7 +338,7 @@ class Mux:
             and self._h2.open_outbound_streams + 1 < self._h2.remote_settings.max_concurrent_streams
         ):
             ident = self._h2.get_next_available_stream_id()
-            self._h2.send_headers(ident, _request(SPARE_PATH))
+            self._h2.send_headers(ident, request(SPARE_PATH))
             self._parked[ident] = time.monotonic()
             self._wake()
 
@@ -509,7 +510,7 @@ class Mux:
             self._spares.append(ident)
             self._spare.fire()
             return
-        if self._arrived(MuxStream(self, ident, _decode_label(path.removeprefix(b"/")))):
+        if self._arrived(MuxStream(self, ident, decode_label(path.removeprefix(b"/")))):
             self._h2.send_headers(ident, OPENED)
 
     def _status(self, ident: int, headers: dict[bytes, bytes]) -> None:
@@ -543,7 +544,7 @@ class Mux:
             self._parking = False
             self._reset(ident, ErrorCodes.CANCEL)
             return
-        self._arrived(MuxStream(self, ident, _decode_label(label)))
+        self._arrived(MuxStream(self, ident, decode_label(label)))
         self._park()
 
     def _arrived(self, stream: MuxStream) -> bool:

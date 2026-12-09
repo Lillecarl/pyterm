@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from ssh_servers import SSHD, Connect, an_asyncssh_server, an_openssh_server
 
-from pywire import edge, ssh, tunnel, websocket, webtransport
+from pywire import calls, edge, quic, ssh, tunnel, websocket, webtransport
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
@@ -255,7 +255,17 @@ http {{
             proxy_set_header Connection upgrade;
         }}
     }}
+    {quic}
 }}
+"""
+
+NGINX_QUIC = """
+    server {{
+        listen 127.0.0.1:{port} quic;
+        ssl_certificate {where}/certificate.pem;
+        ssl_certificate_key {where}/key.pem;
+        location / {{ grpc_pass grpc://unix:{where}/back; }}
+    }}
 """
 
 
@@ -265,13 +275,25 @@ def needs_nginx() -> None:
 
 
 @asynccontextmanager
-async def an_nginx(where: str, timeout: str = "1h") -> AsyncIterator[str]:
+async def an_nginx(where: str, timeout: str = "1h", quic_port: int | None = None) -> AsyncIterator[str]:
     """nginx from `where/front`, configured as a deployment has to be: gRPC to `where/back`, WebSockets to `where/ws`.
 
-    *timeout* is how long a call or a WebSocket may stay quiet, each way.
+    *timeout* is how long a call or a WebSocket may stay quiet, each way. With
+    *quic_port*, nginx also takes HTTP/3 on that UDP port of 127.0.0.1, with
+    `a_certificate`, and passes its gRPC calls to `where/back` too.
     """
     needs_nginx()
-    conf = NGINX_CONF.format(where=where, timeout=timeout, websocket=websocket.PATH)
+    quic = ""
+    if quic_port is not None:
+        certificate, key = a_certificate()
+        await anyio.Path(f"{where}/certificate.pem").write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+        await anyio.Path(f"{where}/key.pem").write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            )
+        )
+        quic = NGINX_QUIC.format(where=where, port=quic_port)
+    conf = NGINX_CONF.format(where=where, timeout=timeout, websocket=websocket.PATH, quic=quic)
     await anyio.Path(f"{where}/nginx.conf").write_text(conf)
     command = [NGINX, "-e", "stderr", "-p", where, "-c", f"{where}/nginx.conf"]
     async with await anyio.open_process(command, stdout=None, stderr=None) as nginx:
@@ -423,38 +445,88 @@ def quic_server() -> QuicConfiguration:
 
 
 @asynccontextmanager
-async def a_webtransport_server(
-    settings: webtransport.Settings | None = None,
-) -> AsyncIterator[tuple[webtransport.TransportServer, int]]:
-    """A server on a UDP port of 127.0.0.1, and the port."""
-    socket = await anyio.create_udp_socket(local_host="127.0.0.1")
-    port = socket.extra(anyio.abc.SocketAttribute.local_port)
-    async with webtransport.TransportServer.serving(socket, quic_server(), settings) as server:
+async def a_quic_server[S: quic.Server](
+    kind: type[S], settings: quic.Settings | None = None
+) -> AsyncIterator[tuple[S, int]]:
+    """A server of *kind* on a UDP port of 127.0.0.1, and the port."""
+    udp = await anyio.create_udp_socket(local_host="127.0.0.1")
+    port = udp.extra(anyio.abc.SocketAttribute.local_port)
+    async with kind.serving(udp, quic_server(), settings) as server:
         yield server, port
 
 
+def a_webtransport_server(
+    settings: webtransport.Settings | None = None,
+) -> AbstractAsyncContextManager[tuple[webtransport.TransportServer, int]]:
+    return a_quic_server(webtransport.TransportServer, settings)
+
+
+def a_call_server(
+    settings: calls.Settings | None = None,
+) -> AbstractAsyncContextManager[tuple[calls.CallServer, int]]:
+    return a_quic_server(calls.CallServer, settings)
+
+
+def a_quic_network(
+    server: type[quic.Server], dialing: Callable[..., AbstractAsyncContextManager[quic.Connection]]
+) -> Network:
+    """Each dial is a QUIC connection on 127.0.0.1 to a server of that kind. A sever aborts the connection."""
+
+    @asynccontextmanager
+    async def make(serve: Serve) -> AsyncIterator[Dial]:
+        async with a_quic_server(server) as (listening, port), anyio.create_task_group() as tasks:
+
+            async def run(arrival: AbstractAsyncContextManager[quic.Connection]) -> None:
+                async with arrival as connection:
+                    await serve(connection, connection.abort)
+
+            async def arrivals() -> None:
+                while True:
+                    tasks.start_soon(run, await listening.accept())
+
+            tasks.start_soon(arrivals)
+
+            @asynccontextmanager
+            async def dial() -> AsyncIterator[Dialed]:
+                async with dialing("127.0.0.1", port, quic_client()) as connection:
+                    yield Dialed(connection, connection.abort)
+
+            yield dial
+            tasks.cancel_scope.cancel()
+
+    return make
+
+
+def a_free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 @asynccontextmanager
-async def _a_webtransport_network(serve: Serve) -> AsyncIterator[Dial]:
-    """Each dial is a QUIC connection on 127.0.0.1 with one WebTransport session. A sever aborts the connection."""
-    async with a_webtransport_server() as (server, port), anyio.create_task_group() as tasks:
+async def _a_tunnel_over_http3(serve: Serve) -> AsyncIterator[Dial]:
+    """Each dial is a tunnel call over HTTP/3 to nginx, which passes it to a `TunnelServer` over HTTP/2."""
+    needs_nginx()
+    with tempfile.TemporaryDirectory() as where:
+        port = a_free_udp_port()
+        async with (
+            tunnel.TunnelServer.serving(await anyio.create_unix_listener(f"{where}/back")) as server,
+            anyio.create_task_group() as tasks,
+            an_nginx(where, quic_port=port),
+        ):
+            tasks.start_soon(_serve_arrivals, server, serve, tasks)
 
-        async def run(arrival: AbstractAsyncContextManager[webtransport.Transport]) -> None:
-            async with arrival as transport:
-                await serve(transport, transport.abort)
+            @asynccontextmanager
+            async def dial() -> AsyncIterator[Dialed]:
+                settings = calls.Settings(spares=0)
+                async with (
+                    calls.dialing("127.0.0.1", port, quic_client(), settings, authority="localhost") as outer,
+                    tunnel.inside(await outer.open(tunnel.TUNNEL)) as mux,
+                ):
+                    yield Dialed(mux, outer.abort)
 
-        async def arrivals() -> None:
-            while True:
-                tasks.start_soon(run, await server.accept())
-
-        tasks.start_soon(arrivals)
-
-        @asynccontextmanager
-        async def dial() -> AsyncIterator[Dialed]:
-            async with webtransport.dialing("127.0.0.1", port, quic_client()) as transport:
-                yield Dialed(transport, transport.abort)
-
-        yield dial
-        tasks.cancel_scope.cancel()
+            yield dial
+            tasks.cancel_scope.cancel()
 
 
 CARRIERS: dict[str, Network] = {
@@ -473,7 +545,9 @@ CARRIERS: dict[str, Network] = {
     "ssh-asyncssh": _an_ssh_network(an_asyncssh_server),
     "ssh-openssh": _an_ssh_network(_an_openssh_server),
     "ssh-relay": _an_ssh_network(a_closed_openssh_server),
-    "webtransport-udp": _a_webtransport_network,
+    "webtransport-udp": a_quic_network(webtransport.TransportServer, webtransport.dialing),
+    "calls-udp": a_quic_network(calls.CallServer, calls.dialing),
+    "tunnel-http3-nginx": _a_tunnel_over_http3,
 }
 
 
