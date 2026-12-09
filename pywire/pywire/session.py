@@ -52,6 +52,10 @@ class Ack(msgspec.Struct, frozen=True, tag="ack"):
     wanted: int
 
 
+class Ping(msgspec.Struct, frozen=True, tag="ping"):
+    """Sent on a control lane that had nothing else to carry for a heartbeat."""
+
+
 class Attach(msgspec.Struct, frozen=True, tag="attach"):
     channel: str
     label: str
@@ -66,7 +70,7 @@ class End(msgspec.Struct, frozen=True, tag="end"):
     number: int
 
 
-type ControlMessage = Hello | Ack
+type ControlMessage = Hello | Ack | Ping
 type LaneMessage = Attach | Data | End
 
 _encode = msgspec.msgpack.Encoder().encode
@@ -104,6 +108,18 @@ class Settings:
     redial_delay_max: float = 2.0
     linger: float = 30.0
     """Seconds the dialer goes on redialing before the session is lost."""
+    heartbeat: float = 5.0
+    """Seconds of silence on the control lane after which a side sends `Ping`."""
+    heartbeat_timeout: float = 20.0
+    """Seconds without a word from the peer after which a carrier counts as lost.
+
+    A carrier can die without an error: a NAT drops its mapping, or a host
+    vanishes. Then nothing fails a read, and only this notices.
+    """
+
+    def __post_init__(self) -> None:
+        if self.heartbeat_timeout <= self.heartbeat:
+            raise ValueError("heartbeat_timeout %g is not over heartbeat %g" % (self.heartbeat_timeout, self.heartbeat))
 
 
 @dataclass
@@ -429,7 +445,7 @@ class Session:
                         await channel._acked(wanted.get(channel.key, 0))
                 async with anyio.create_task_group() as tasks:
                     tasks.start_soon(self._guarded, self._read_control, reader)
-                    tasks.start_soon(self._guarded, self._write_acks, control)
+                    tasks.start_soon(self._guarded, self._write_control, control)
                     tasks.start_soon(self._guarded, self._accept_lanes, carrier, wanted)
                     self._carrier, self._run_tasks = carrier, tasks
                     for channel in list(self.channels.values()):
@@ -450,22 +466,34 @@ class Session:
                 self._run_done.set()
 
     async def _read_control(self, reader: BufferedByteReceiveStream) -> None:
-        while True:
-            message = _control.decode(await read_message(reader, self.settings.message_limit))
-            if not isinstance(message, Ack):
-                raise FramingError("%r after the hello" % (message,))
-            channel = self.channels.get(message.channel)
-            if channel is not None:
-                await channel._acked(message.wanted)
+        timeout = self.settings.heartbeat_timeout
+        with anyio.CancelScope() as silence:
+            while True:
+                silence.deadline = anyio.current_time() + timeout
+                message = _control.decode(await read_message(reader, self.settings.message_limit))
+                if isinstance(message, Ping):
+                    continue
+                if not isinstance(message, Ack):
+                    raise FramingError("%r after the hello" % (message,))
+                channel = self.channels.get(message.channel)
+                if channel is not None:
+                    await channel._acked(message.wanted)
+        raise TimeoutError("no word from the peer for %g seconds" % (timeout,))
 
-    async def _write_acks(self, control: Lane) -> None:
+    async def _write_control(self, control: Lane) -> None:
+        """Acks as they come due, and a `Ping` after each heartbeat with none.
+
+        One task writes the control lane: a frame from two writers could interleave on it.
+        """
         # Everything this side consumed so far, again: the peer may have missed it on the last carrier.
         self._acks.update(self._wanted())
         while True:
-            while not self._acks:
-                await self._acks_due.wait()
+            with anyio.move_on_after(self.settings.heartbeat):
+                while not self._acks:
+                    await self._acks_due.wait()
             acks, self._acks = self._acks, {}
-            await control.send(b"".join(frame(_encode(Ack(key, wanted))) for key, wanted in acks.items()))
+            messages = [Ack(key, wanted) for key, wanted in acks.items()] or [Ping()]
+            await control.send(b"".join(frame(_encode(message)) for message in messages))
 
     async def _accept_lanes(self, carrier: Carrier, wanted: dict[str, int]) -> None:
         async with anyio.create_task_group() as tasks:

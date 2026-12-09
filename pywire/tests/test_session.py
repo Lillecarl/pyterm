@@ -14,6 +14,7 @@ import pytest
 from conftest import CARRIERS, Sever
 
 from pywire.carrier import Arrivals, Carrier
+from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, MuxArrivals, Side
 from pywire.session import Channel, Session, SessionLost, SessionServer, Settings
 from pywire.signal import Signal
@@ -237,6 +238,68 @@ async def test_a_long_healthy_carrier_does_not_count_against_the_linger() -> Non
             await sessions.cut()
             await near.send(b"after")
             assert await far.receive() == b"after"
+
+
+@asynccontextmanager
+async def a_session_over_faults(settings: Settings) -> AsyncIterator[tuple[Sessions, list[Faults]]]:
+    """A session over inproc links, each with its faults, newest last."""
+    server = SessionServer(settings)
+    links: list[Faults] = []
+
+    async def serve(far: anyio.abc.ByteStream) -> None:
+        async with Mux.over(far, Side.LISTENER) as mux:
+            await server.serve(mux)
+
+    async with anyio.create_task_group() as tasks:
+
+        @asynccontextmanager
+        async def redial() -> AsyncIterator[Carrier]:
+            near, far, faults = pipe()
+            links.append(faults)
+            tasks.start_soon(serve, far)
+            async with Mux.over(near, Side.DIALER) as mux:
+                yield mux
+
+        async with Session.dialing(redial, settings) as dialer:
+            yield Sessions(dialer, await server.accept(), server, {}), links
+        tasks.cancel_scope.cancel()
+
+
+async def test_a_carrier_gone_silent_is_replaced() -> None:
+    """A link that stops passing bytes raises nothing; the heartbeat ends it and the dialer brings another."""
+    settings = Settings(heartbeat=0.05, heartbeat_timeout=0.3)
+    with anyio.fail_after(5):
+        async with a_session_over_faults(settings) as (sessions, links):
+            near = await sessions.dialer.open("c")
+            await near.send(b"before")
+            far = await sessions.listener.accept()
+            assert await far.receive() == b"before"
+            links[-1].stall()
+            await near.send(b"after")
+            assert await far.receive() == b"after"
+            assert len(links) == 2
+            assert sessions.dialer.carriers == sessions.listener.carriers == 2
+            assert isinstance(sessions.dialer.last_failure, TimeoutError)
+
+
+async def test_an_idle_healthy_carrier_outlives_many_heartbeats() -> None:
+    settings = Settings(heartbeat=0.02, heartbeat_timeout=0.1)
+    with anyio.fail_after(5):
+        async with a_session_over_faults(settings) as (sessions, links):
+            near = await sessions.dialer.open("c")
+            await near.send(b"before")
+            far = await sessions.listener.accept()
+            assert await far.receive() == b"before"
+            await anyio.sleep(1)
+            await near.send(b"after")
+            assert await far.receive() == b"after"
+            assert len(links) == 1
+            assert sessions.dialer.carriers == sessions.listener.carriers == 1
+
+
+def test_a_heartbeat_timeout_must_exceed_the_heartbeat() -> None:
+    with pytest.raises(ValueError, match="heartbeat"):
+        Settings(heartbeat=1, heartbeat_timeout=1)
 
 
 async def test_cancelled_receives_lose_nothing(carrier: str) -> None:
