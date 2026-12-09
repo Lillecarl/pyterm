@@ -158,6 +158,19 @@ async def test_a_goaway_ends_the_carrier() -> None:
                 await dialer.open("late")
 
 
+async def test_a_listener_with_no_spare_gives_up_in_time() -> None:
+    """A proxy can stop the spares for good, and nothing else tells the listener."""
+    with anyio.fail_after(5):
+        async with a_connection(Settings(spares=0, spare_timeout=0.2)) as (dialer, listener):
+            with pytest.raises(anyio.BrokenResourceError, match="no spare call"):
+                await listener.open("never")
+            assert listener.failure is None
+            near = await dialer.open("fine")
+            await near.send(b"y")
+            far = await listener.accept()
+            assert (far.label, await far.receive()) == ("fine", b"y")
+
+
 async def test_a_listener_waiting_for_a_spare_learns_of_the_end() -> None:
     with anyio.fail_after(5):
         async with a_connection(Settings(spares=0)) as (_, listener), anyio.create_task_group() as tasks:

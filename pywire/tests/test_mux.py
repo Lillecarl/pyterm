@@ -159,12 +159,13 @@ async def test_a_spare_reset_after_a_while_is_replaced(link: str, monkeypatch: p
 
 async def test_a_spare_reset_at_once_stops_the_spares(link: str) -> None:
     with anyio.fail_after(5):
-        async with a_mux_pair(link, Settings(spares=2)) as pair:
+        async with a_mux_pair(link, Settings(spares=2, spare_timeout=0.3)) as pair:
             await _reset_spares(pair)
             await pair.dialer.ping()
-            with anyio.move_on_after(0.3):
+            with pytest.raises(anyio.BrokenResourceError, match="no spare call"):
                 await pair.listener.open("never")
-                pytest.fail("the listener found a spare the dialer should not have opened")
+            # The open failed, not the mux.
+            await pair.dialer.ping()
 
 
 async def test_spares_refused_before_the_stream_limit_arrived_come_back(link: str) -> None:

@@ -39,6 +39,8 @@ from pywire.signal import Signal
 class Settings(quic.Settings):
     spares: int = 4
     """Calls the dialer keeps open for the listener to open lanes on. The listener's `open` waits for one."""
+    spare_timeout: float = 10.0
+    """Seconds the listener's `open` waits for a spare. A proxy can stop the spares for good, and nothing else says so."""
 
 
 class Calls(quic.Connection):
@@ -73,11 +75,14 @@ class Calls(quic.Connection):
         return lane
 
     async def _claim(self, label: str) -> QuicLane:
-        while True:
-            self._check()
-            if self._spares:
-                break
-            await self._spare.wait()
+        with anyio.move_on_after(self.settings.spare_timeout):
+            while True:
+                self._check()
+                if self._spares:
+                    break
+                await self._spare.wait()
+        if not self._spares:
+            raise anyio.BrokenResourceError(f"no spare call came from the dialer in {self.settings.spare_timeout:g} s")
         ident = self._spares.popleft()
         self._h3.send_headers(ident, [*OPENED, (LABEL_HEADER, encode_label(label))])
         lane = self._lanes[ident] = QuicLane(self, ident, label)

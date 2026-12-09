@@ -117,6 +117,8 @@ class Settings:
     """Seconds a closing mux waits for its queued bytes to reach the link."""
     spares: int = 4
     """Calls the dialer keeps open for the listener to open lanes on. The listener's `open` waits for one."""
+    spare_timeout: float = 10.0
+    """Seconds the listener's `open` waits for a spare. A proxy can stop the spares for good, and nothing else says so."""
 
 
 class MuxStream(Lane):
@@ -318,11 +320,14 @@ class Mux:
         return stream
 
     async def _claim(self, label: str) -> MuxStream:
-        while True:
-            self._check()
-            if self._spares:
-                break
-            await self._spare.wait()
+        with anyio.move_on_after(self.settings.spare_timeout):
+            while True:
+                self._check()
+                if self._spares:
+                    break
+                await self._spare.wait()
+        if not self._spares:
+            raise anyio.BrokenResourceError(f"no spare call came from the dialer in {self.settings.spare_timeout:g} s")
         ident = self._spares.popleft()
         self._h2.send_headers(ident, [*OPENED, (LABEL_HEADER, encode_label(label))])
         stream = self._streams[ident] = MuxStream(self, ident, label)
