@@ -185,6 +185,10 @@ let
     # anyio from our fork, in this set alone: `nix/anyio.nix` says why.
     anyio = ps.lift final.python (pkgs.callPackage ./nix/anyio.nix { } final.python);
 
+    # aioquic from our fork, and the pylsqpack it needs: `nix/aioquic.nix` says why.
+    aioquic = ps.lift final.python (pkgs.callPackage ./nix/aioquic.nix { } final.python).aioquic;
+    pylsqpack = ps.lift final.python (pkgs.callPackage ./nix/aioquic.nix { } final.python).pylsqpack;
+
     # The test equipment the collection's suites share: the seats, the
     # drivers, the budgets. It takes the floor the widgets take and never
     # a layer above it, so every repository's checks can take it as an
