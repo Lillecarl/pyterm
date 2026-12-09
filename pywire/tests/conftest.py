@@ -14,11 +14,12 @@ import anyio.abc
 import pytest
 from ssh_servers import SSHD, Connect, an_asyncssh_server, an_openssh_server
 
+from pywire import ssh
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
 from pywire.sockets import Sockets, SocketsServer
-from pywire.ssh import RelayOverSSH, UnixListenerOverSSH, UnixPathOverSSH
+from pywire.ssh import FarSide
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,53 +177,32 @@ def a_closed_openssh_server() -> AbstractAsyncContextManager[Connect]:
     return _an_openssh_server(["DisableForwarding yes"])
 
 
-@asynccontextmanager
-async def _a_relay_network(serve: Serve) -> AsyncIterator[Dial]:
-    """Each dial is an SSH connection whose one exec channel runs `pywire.relay`, with the mux over it."""
-    async with a_closed_openssh_server() as connect:
-        with tempfile.TemporaryDirectory() as where:
-            path = f"{where}/listener"
-            async with await anyio.create_unix_listener(path) as unix, anyio.create_task_group() as tasks:
-                tasks.start_soon(unix.serve, functools.partial(_serve_mux, serve))
-
-                @asynccontextmanager
-                async def dial() -> AsyncIterator[Dialed]:
-                    async with connect() as connection:
-                        link = await RelayOverSSH(connection, path, sys.executable).connect()
-                        async with Mux.over(link, Side.DIALER) as mux:
-
-                            async def sever() -> None:
-                                connection.abort()
-
-                            yield Dialed(mux, sever)
-
-                yield dial
-                tasks.cancel_scope.cancel()
-
-
 def _an_ssh_network(server: Callable[[], AbstractAsyncContextManager[Connect]]) -> Network:
-    """Each dial is an SSH connection: lanes go to the listener's socket, and come back through a fresh forward."""
+    """Each dial is an SSH connection, and `ssh.dialing` picks the way: forwards if the server allows them, else the relay.
+
+    The far side listens both ways, as a real one would.
+    """
 
     @asynccontextmanager
     async def make(serve: Serve) -> AsyncIterator[Dial]:
         async with server() as connect:
             with tempfile.TemporaryDirectory() as where:
-                far, names = f"{where}/listener", itertools.count()
+                far, names = FarSide(f"{where}/sockets", f"{where}/mux", sys.executable), itertools.count()
                 async with (
-                    SocketsServer.serving(await anyio.create_unix_listener(far), anyio.UNIXConnectable) as sockets,
+                    SocketsServer.serving(
+                        await anyio.create_unix_listener(far.sockets), anyio.UNIXConnectable
+                    ) as sockets,
                     _serving_arrivals(sockets, serve),
+                    await anyio.create_unix_listener(far.mux) as unix,
+                    anyio.create_task_group() as tasks,
                 ):
+                    tasks.start_soon(unix.serve, functools.partial(_serve_mux, serve))
 
                     @asynccontextmanager
                     async def dial() -> AsyncIterator[Dialed]:
-                        back = f"{where}/back-{next(names)}"
                         async with (
                             connect() as connection,
-                            Sockets.dialing(
-                                await UnixListenerOverSSH.create(connection, back),
-                                UnixPathOverSSH(connection, far),
-                                back,
-                            ) as carrier,
+                            ssh.dialing(connection, far, f"{where}/back-{next(names)}") as carrier,
                         ):
 
                             async def sever() -> None:
@@ -231,6 +211,7 @@ def _an_ssh_network(server: Callable[[], AbstractAsyncContextManager[Connect]]) 
                             yield Dialed(carrier, sever)
 
                     yield dial
+                    tasks.cancel_scope.cancel()
 
     return make
 
@@ -240,7 +221,7 @@ CARRIERS: dict[str, Network] = {
     "sockets-unix": _a_sockets_network,
     "ssh-asyncssh": _an_ssh_network(an_asyncssh_server),
     "ssh-openssh": _an_ssh_network(_an_openssh_server),
-    "ssh-relay": _a_relay_network,
+    "ssh-relay": _an_ssh_network(a_closed_openssh_server),
 }
 
 

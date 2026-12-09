@@ -14,13 +14,18 @@ from __future__ import annotations
 
 import contextlib
 import shlex
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import anyio
 import anyio.abc
 import anyio.lowlevel
 import asyncssh
+
+from pywire import mux, sockets
+from pywire.carrier import Carrier
 
 SSH_ERRORS = (asyncssh.Error, asyncssh.ChannelListenError, OSError)
 """ChannelListenError, for a refused forward, derives from neither of the others."""
@@ -159,3 +164,48 @@ class UnixListenerOverSSH(anyio.abc.Listener[anyio.abc.ByteStream]):
         await anyio.lowlevel.checkpoint()
         self._send.close()
         self._server.close()
+
+
+@dataclass(frozen=True, slots=True)
+class FarSide:
+    """Where the far side listens, by the way a dialer may come."""
+
+    sockets: str
+    """A `SocketsServer`'s socket, for a dialer whose forwards get through."""
+    mux: str
+    """A `MuxArrivals` socket, for a dialer that comes through the relay."""
+    python: str = "python3"
+    """The far side's Python with pywire, which runs the relay."""
+
+
+@asynccontextmanager
+async def dialing(
+    connection: asyncssh.SSHClientConnection,
+    far: FarSide,
+    back: str,
+    settings: sockets.Settings | None = None,
+) -> AsyncIterator[Carrier]:
+    """A carrier over *connection*: a lane per SSH channel if the server forwards, else the mux over the relay.
+
+    OpenSSH answers a refused streamlocal forward and a missing socket with the
+    same reason code, so either one sends the dialer to the relay. The refusal
+    then rides along as a note on whatever the relay raises.
+    """
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            carrier: Carrier = await stack.enter_async_context(
+                sockets.Sockets.dialing(
+                    await UnixListenerOverSSH.create(connection, back),
+                    UnixPathOverSSH(connection, far.sockets),
+                    back,
+                    settings,
+                )
+            )
+        except OSError as refused:
+            try:
+                link = await RelayOverSSH(connection, far.mux, far.python).connect()
+                carrier = await stack.enter_async_context(mux.Mux.over(link, mux.Side.DIALER))
+            except Exception as relay_failure:
+                relay_failure.add_note("forwards refused first: %s" % (refused,))
+                raise
+        yield carrier
