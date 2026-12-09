@@ -198,6 +198,8 @@ class MuxStream(Lane):
         self._changed.fire()
 
     def _arrived(self, data: bytes) -> None:
+        if self._failure is not None:
+            return
         self._inbox += data
         self._changed.fire()
 
@@ -501,9 +503,18 @@ class Mux:
             self._h2.send_headers(ident, OPENED)
 
     def _status(self, ident: int, headers: dict[bytes, bytes]) -> None:
-        """A gRPC server ends a call that failed with a status other than 0, in trailers or in a trailers-only answer."""
+        """Break a call that failed: a gRPC status other than 0, or an HTTP one other than 200 from a proxy.
+
+        A proxy that finds no backend answers 502 with a page of its own, which must not reach the lane as data.
+        """
+        if (stream := self._streams.get(ident)) is None:
+            return
+        if (http := headers.get(b":status", b"200")) != b"200":
+            self._reset(ident, ErrorCodes.CANCEL)
+            stream._break(anyio.BrokenResourceError(f"HTTP status {http.decode()}"), discard=True)
+            return
         status = headers.get(b"grpc-status")
-        if status is None or status == b"0" or (stream := self._streams.get(ident)) is None:
+        if status is None or status == b"0":
             return
         message = unquote(headers.get(b"grpc-message", b"").decode("ascii", errors="replace"))
         stream._break(anyio.BrokenResourceError(f"grpc-status {status.decode()}: {message}"), discard=False)

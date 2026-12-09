@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import tempfile
 from collections.abc import AsyncIterator
 
 import anyio
@@ -11,6 +12,7 @@ import grpc
 import grpc.aio
 import pytest
 from anyio.streams.buffered import BufferedByteReceiveStream
+from conftest import an_nginx
 
 from pywire.framing import frame, read_message
 from pywire.mux import Mux, MuxArrivals, Side
@@ -46,6 +48,17 @@ async def test_a_grpc_client_calls_a_lane() -> None:
                     assert [reply async for reply in call] == [b"one", b"two"]
                     assert await call.code() == grpc.StatusCode.OK
     assert labels == ["echo.Echo/Bidi"]
+
+
+async def test_a_proxy_with_no_backend_breaks_the_lane() -> None:
+    """nginx answers HTTP 502 with a page of its own, and none of the page reaches the lane."""
+    with anyio.fail_after(10), tempfile.TemporaryDirectory() as where:
+        async with an_nginx(where) as front, Mux.over(await anyio.connect_unix(front), Side.DIALER) as mux:
+            lane = await mux.open("x")
+            await lane.send_eof()
+            with pytest.raises(anyio.BrokenResourceError) as raised:
+                await lane.receive()
+            assert "HTTP status 502" in str(raised.value.__cause__)
 
 
 async def test_a_lane_calls_a_grpc_server() -> None:
