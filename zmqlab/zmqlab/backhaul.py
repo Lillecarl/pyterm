@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 import anyio
@@ -28,10 +29,19 @@ from .lanes import Lane
 if TYPE_CHECKING:
     from pathlib import Path
 
-__all__ = ["CHUNK", "Backhaul", "path_of"]
+__all__ = ["CHUNK", "Backhaul", "Carried", "path_of"]
 
 #: The most bytes one read takes off a channel or a socket.
 CHUNK: Final = 65_536
+
+
+@dataclass(slots=True)
+class Carried:
+    "What one lane's channels carried: bytes out to the far end, bytes back, channels opened."
+
+    out: int = 0
+    back: int = 0
+    channels: int = 0
 
 
 def path_of(base: Path, lane: Lane) -> Path:
@@ -49,8 +59,7 @@ class Backhaul:
         self.ssh = ssh
         self.here = here
         self.there = there
-        #: Bytes carried, by lane: (out to the far end, in from it).
-        self.carried: dict[Lane, list[int]] = {lane: [0, 0] for lane in Lane}
+        self.carried = {lane: Carried() for lane in Lane}
         #: Why the far end last refused a lane's channel.
         self.refused: dict[Lane, str] = {}
 
@@ -76,12 +85,13 @@ class Backhaul:
                 except (asyncssh.Error, OSError) as error:
                     self.refused[lane] = str(error)
                     return
-                counts = self.carried[lane]
+                carried = self.carried[lane]
+                carried.channels += 1
 
                 async def out(scope: anyio.CancelScope) -> None:
                     with contextlib.suppress(anyio.BrokenResourceError, ConnectionError):
                         async for data in local:
-                            counts[0] += len(data)
+                            carried.out += len(data)
                             writer.write(data)
                             await writer.drain()
                     scope.cancel()
@@ -89,7 +99,7 @@ class Backhaul:
                 async def back(scope: anyio.CancelScope) -> None:
                     with contextlib.suppress(anyio.BrokenResourceError, anyio.ClosedResourceError, ConnectionError):
                         while data := await reader.read(CHUNK):
-                            counts[1] += len(data)
+                            carried.back += len(data)
                             await local.send(data)
                     scope.cancel()
 

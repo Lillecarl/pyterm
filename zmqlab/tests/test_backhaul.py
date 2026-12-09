@@ -50,7 +50,7 @@ async def test_a_key_goes_over_ssh_and_back(context, tmp_path, ssh_connect):
             await watch.until(True)
             await near.send(Kind.KEY, b"q")
             assert await near.receive(Lane.INPUT) == (Kind.KEY, b"q")
-    assert backhaul.carried[Lane.INPUT][1] > 0
+    assert backhaul.carried[Lane.INPUT].back > 0
 
 
 async def test_a_key_goes_around_a_file_the_far_end_never_reads(context, tmp_path, ssh_connect):

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -24,7 +25,7 @@ from .watch import WATCHED
 if TYPE_CHECKING:
     from pathlib import Path
 
-__all__ = ["End", "Link", "Message", "endpoint"]
+__all__ = ["Counts", "End", "Link", "Message", "endpoint"]
 
 
 class End(StrEnum):
@@ -35,6 +36,14 @@ class End(StrEnum):
 
 
 type Message = tuple[Kind, bytes]
+
+
+@dataclass(slots=True)
+class Counts:
+    "Messages one lane has sent, and given to its reader."
+
+    sent: int = 0
+    received: int = 0
 
 
 def endpoint(base: Path, lane: Lane) -> str:
@@ -85,6 +94,7 @@ class Link:
         self.numbering = {lane: Numbering() for lane in ordered}
         self.in_order: dict[Lane, InOrder[Message]] = {lane: InOrder() for lane in ordered}
         self.ready: dict[Lane, deque[Message]] = {lane: deque() for lane in ordered}
+        self.counts = {lane: Counts() for lane in self.sockets}
 
     def _only_kind(self, lane: Lane) -> Kind:
         "The one kind a latest lane carries: conflate takes no second frame to name it."
@@ -98,9 +108,15 @@ class Link:
         else:
             header = self.numbering[lane].next_header()
             await self.sockets[lane].send_multipart([header, kind.encode(), payload])
+        self.counts[lane].sent += 1
 
     async def receive(self, lane: Lane) -> Message:
         "The next message of one lane. Each lane has its own reader, so none waits for another."
+        message = await self._next(lane)
+        self.counts[lane].received += 1
+        return message
+
+    async def _next(self, lane: Lane) -> Message:
         if DELIVERY_OF[lane] is Delivery.LATEST:
             (payload,) = await self.sockets[lane].recv_multipart()
             return self._only_kind(lane), payload
