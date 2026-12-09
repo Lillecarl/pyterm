@@ -6,7 +6,7 @@ whose rows a Python function makes at query time from the objects the
 links already hold. Nothing is copied into SQLite and nothing has to be
 kept in step: a query sees the counts as they are when it runs.
 
-    SELECT link, lane, sent, received FROM lanes WHERE up
+    SELECT link, lane, sent, received FROM lanes WHERE connections > 0
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 
     from .backhaul import Backhaul
     from .link import Link
-    from .watch import LinkWatch
 
 __all__ = ["Station", "register"]
 
@@ -34,10 +33,9 @@ type Row = tuple[str | int | bool | None, ...]
 
 @dataclass(slots=True)
 class Station:
-    "What one process holds, by link name: its links, their watches and their backhauls."
+    "What one process holds, by link name: its links and their backhauls."
 
     links: dict[str, Link] = field(default_factory=dict)
-    watches: dict[str, LinkWatch] = field(default_factory=dict)
     backhauls: dict[str, Backhaul] = field(default_factory=dict)
 
 
@@ -55,27 +53,31 @@ class Table:
 
 
 def links(station: Station) -> Iterator[Row]:
-    for name in station.links:
-        watch = station.watches.get(name)
-        if watch is None:
-            yield name, None, None, None
-        else:
-            yield name, watch.up, watch.ups, watch.downs
+    for name, link in station.links.items():
+        yield name, link.watch.up, link.watch.ups, link.watch.downs
 
 
 def lanes(station: Station) -> Iterator[Row]:
     """
-    `held` counts messages that came early and wait for one before them;
-    `ready` counts those in order that no reader took yet.
+    On an ordered lane: `held` counts messages that came early and wait
+    for one before them, `ready` those in order that nobody received
+    yet, and `unacked` those sent and not acknowledged.
     """
     for name, link in station.links.items():
-        watch = station.watches.get(name)
         for lane, counts in link.counts.items():
-            up = None if watch is None else watch.lanes_up[lane]
-            in_order = link.in_order.get(lane)
-            held = None if in_order is None else len(in_order.held)
-            ready = len(link.ready[lane]) if lane in link.ready else None
-            yield name, lane, DELIVERY_OF[lane], up, counts.sent, counts.received, held, ready
+            ordered = lane in link.outboxes
+            yield (
+                name,
+                lane,
+                DELIVERY_OF[lane],
+                link.watch.connections[lane],
+                counts.sent,
+                counts.received,
+                counts.resent,
+                len(link.in_order[lane].held) if ordered else None,
+                link.ready(lane) if ordered else None,
+                len(link.outboxes[lane].unacked) if ordered else None,
+            )
 
 
 def carried(station: Station) -> Iterator[Row]:
@@ -86,7 +88,10 @@ def carried(station: Station) -> Iterator[Row]:
 
 TABLES: Final = {
     "links": (("link", "up", "ups", "downs"), links),
-    "lanes": (("link", "lane", "delivery", "up", "sent", "received", "held", "ready"), lanes),
+    "lanes": (
+        ("link", "lane", "delivery", "connections", "sent", "received", "resent", "held", "ready", "unacked"),
+        lanes,
+    ),
     "carried": (("link", "lane", "channels", "out_bytes", "back_bytes", "refused"), carried),
 }
 

@@ -12,11 +12,11 @@ from collections.abc import AsyncIterator
 
 import anyio
 import asyncssh
-from test_watch import HEARTBEAT, a_far_end, watched
+from test_watch import HEARTBEAT, a_far_end
 
 from zmqlab.backhaul import Backhaul
 from zmqlab.lanes import Kind, Lane
-from zmqlab.link import End, Link
+from zmqlab.link import End, Link, opened
 
 #: A 10 MB file, in the chunks a sender would cut it into.
 CHUNK = b"f" * 65_536
@@ -36,18 +36,15 @@ async def over_ssh(context, tmp_path, connect) -> AsyncIterator[tuple[Link, Back
     async with a_far_end(there), connect() as ssh, anyio.create_task_group() as tasks:
         backhaul = Backhaul(ssh, here, there)
         await tasks.start(backhaul.run)
-        near = Link(context, here, End.DIALS, heartbeat=HEARTBEAT)
-        try:
+        async with opened(context, here, End.DIALS, heartbeat=HEARTBEAT) as near:
             yield near, backhaul, ssh
-        finally:
-            near.close()
-            tasks.cancel_scope.cancel()
+        tasks.cancel_scope.cancel()
 
 
 async def test_a_key_goes_over_ssh_and_back(context, tmp_path, ssh_connect):
-    async with over_ssh(context, tmp_path, ssh_connect) as (near, backhaul, _ssh), watched(near) as watch:
+    async with over_ssh(context, tmp_path, ssh_connect) as (near, backhaul, _ssh):
         with anyio.fail_after(5):
-            await watch.until(True)
+            await near.watch.until(True)
             await near.send(Kind.KEY, b"q")
             assert await near.receive(Lane.INPUT) == (Kind.KEY, b"q")
     assert backhaul.carried[Lane.INPUT].back > 0
@@ -60,9 +57,9 @@ async def test_a_key_goes_around_a_file_the_far_end_never_reads(context, tmp_pat
     has a window of its own on the same TCP connection: it goes, and
     its echo comes back, while the file still waits.
     """
-    async with over_ssh(context, tmp_path, ssh_connect) as (near, _backhaul, _ssh), watched(near) as watch:
+    async with over_ssh(context, tmp_path, ssh_connect) as (near, _backhaul, _ssh):
         with anyio.fail_after(5):
-            await watch.until(True)
+            await near.watch.until(True)
         file_sent = anyio.Event()
         under_way = anyio.Event()
 
@@ -84,9 +81,9 @@ async def test_a_key_goes_around_a_file_the_far_end_never_reads(context, tmp_pat
 
 
 async def test_the_link_is_down_once_the_ssh_connection_is(context, tmp_path, ssh_connect):
-    async with over_ssh(context, tmp_path, ssh_connect) as (near, _backhaul, ssh), watched(near) as watch:
+    async with over_ssh(context, tmp_path, ssh_connect) as (near, _backhaul, ssh):
         with anyio.fail_after(5):
-            await watch.until(True)
+            await near.watch.until(True)
         ssh.close()
         with anyio.fail_after(10 * HEARTBEAT):
-            await watch.until(False)
+            await near.watch.until(False)

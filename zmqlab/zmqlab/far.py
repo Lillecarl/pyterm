@@ -17,21 +17,20 @@ import anyio
 import zmq.asyncio
 
 from .lanes import Lane
-from .link import End, Link
+from .link import End, opened
 
 __all__ = ["main"]
 
 
 async def serve(base: Path, heartbeat: float) -> None:
     context = zmq.asyncio.Context()
-    link = Link(context, base, End.BINDS, heartbeat=heartbeat)
-    print("ready", flush=True)
     try:
-        while True:
-            kind, payload = await link.receive(Lane.INPUT)
-            await link.send(kind, payload)
+        async with opened(context, base, End.BINDS, heartbeat=heartbeat, resend_after=3 * heartbeat) as link:
+            print("ready", flush=True)
+            while True:
+                kind, payload = await link.receive(Lane.INPUT)
+                await link.send(kind, payload)
     finally:
-        link.close()
         context.term()
 
 

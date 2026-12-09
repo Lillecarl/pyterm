@@ -40,11 +40,17 @@ WATCHED: Final = zmq.EVENT_HANDSHAKE_SUCCEEDED | zmq.EVENT_DISCONNECTED
 
 
 class LinkWatch:
-    "Whether every lane of a link is up, as its sockets' monitors say."
+    """
+    Whether every lane of a link is up, as its sockets' monitors say.
+
+    A lane counts its connections, not a flag: while a frozen peer comes
+    back, the binding end holds the old connection and the new one, and
+    the old one's disconnect comes after the new one's handshake.
+    """
 
     def __init__(self, link: Link) -> None:
         self.link = link
-        self.lanes_up: dict[Lane, bool] = dict.fromkeys(link.sockets, False)
+        self.connections: dict[Lane, int] = dict.fromkeys(link.sockets, 0)
         #: Set at each change of `up`, then replaced.
         self._changed = anyio.Event()
         #: How often the link went up, and down: a reconnect counts once each.
@@ -52,11 +58,15 @@ class LinkWatch:
         self.downs = 0
 
     @property
+    def lanes_up(self) -> dict[Lane, bool]:
+        return {lane: count > 0 for lane, count in self.connections.items()}
+
+    @property
     def up(self) -> bool:
         return all(self.lanes_up.values())
 
     async def run(self) -> None:
-        "Follow every lane's monitor until cancelled."
+        "Follow every lane's monitor until cancelled. Each monitor has this one reader."
         async with anyio.create_task_group() as tasks:
             for lane, monitor in self.link.monitors.items():
                 tasks.start_soon(self._follow, lane, monitor)
@@ -65,7 +75,11 @@ class LinkWatch:
         while True:
             event = parse_monitor_message(await monitor.recv_multipart())["event"]
             was = self.up
-            self.lanes_up[lane] = event == zmq.EVENT_HANDSHAKE_SUCCEEDED
+            if event == zmq.EVENT_HANDSHAKE_SUCCEEDED:
+                self.connections[lane] += 1
+            else:
+                self.connections[lane] = max(0, self.connections[lane] - 1)
+            self.link.connection_changed(lane)
             if self.up != was:
                 if self.up:
                     self.ups += 1

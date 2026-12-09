@@ -13,10 +13,10 @@ from collections.abc import AsyncIterator
 
 import anyio
 import anyio.abc
+import pytest
 
 from zmqlab.lanes import Kind, Lane
-from zmqlab.link import End, Link
-from zmqlab.watch import LinkWatch
+from zmqlab.link import End, opened
 
 #: Seconds between heartbeats: a frozen peer is dropped after three.
 HEARTBEAT = 0.1
@@ -39,76 +39,60 @@ async def a_far_end(base, heartbeat: float = HEARTBEAT) -> AsyncIterator[anyio.a
             await process.wait()
 
 
-@contextlib.asynccontextmanager
-async def watched(link: Link) -> AsyncIterator[LinkWatch]:
-    watch = LinkWatch(link)
-    async with anyio.create_task_group() as tasks:
-        tasks.start_soon(watch.run)
-        yield watch
-        tasks.cancel_scope.cancel()
-
-
 async def test_a_link_is_up_once_every_lane_shook_hands(context, tmp_path):
-    binds = Link(context, tmp_path / "link", End.BINDS)
-    async with watched(binds) as watch:
-        assert not watch.up
-        dials = Link(context, tmp_path / "link", End.DIALS)
+    async with opened(context, tmp_path / "link", End.BINDS) as binds:
+        assert not binds.watch.up
+        async with opened(context, tmp_path / "link", End.DIALS):
+            with anyio.fail_after(5):
+                await binds.watch.until(True)
         with anyio.fail_after(5):
-            await watch.until(True)
-        dials.close()
-        with anyio.fail_after(5):
-            await watch.until(False)
+            await binds.watch.until(False)
 
 
 async def test_a_frozen_peer_is_found_down_by_heartbeats_and_comes_back(context, tmp_path):
     base = tmp_path / "far"
-    async with a_far_end(base) as far:
-        near = Link(context, base, End.DIALS, heartbeat=HEARTBEAT)
-        async with watched(near) as watch:
-            with anyio.fail_after(5):
-                await watch.until(True)
-            far.send_signal(signal.SIGSTOP)
-            with anyio.fail_after(10 * HEARTBEAT):
-                await watch.until(False)
-            far.send_signal(signal.SIGCONT)
-            with anyio.fail_after(5):
-                await watch.until(True)
-            assert (watch.ups, watch.downs) == (2, 1)
+    async with a_far_end(base) as far, opened(context, base, End.DIALS, heartbeat=HEARTBEAT) as near:
+        with anyio.fail_after(5):
+            await near.watch.until(True)
+        far.send_signal(signal.SIGSTOP)
+        with anyio.fail_after(10 * HEARTBEAT):
+            await near.watch.until(False)
+        far.send_signal(signal.SIGCONT)
+        with anyio.fail_after(5):
+            await near.watch.until(True)
+        assert (near.watch.ups, near.watch.downs) == (2, 1)
 
 
 async def test_without_heartbeats_a_frozen_peer_looks_up(context, tmp_path):
     "The control: nothing closes, so nothing says the peer is gone."
     base = tmp_path / "far"
-    async with a_far_end(base) as far:
-        near = Link(context, base, End.DIALS)
-        async with watched(near) as watch:
-            with anyio.fail_after(5):
-                await watch.until(True)
-            far.send_signal(signal.SIGSTOP)
-            with anyio.move_on_after(30 * HEARTBEAT):
-                await watch.until(False)
-            assert watch.up
+    async with a_far_end(base) as far, opened(context, base, End.DIALS) as near:
+        with anyio.fail_after(5):
+            await near.watch.until(True)
+        far.send_signal(signal.SIGSTOP)
+        with anyio.move_on_after(30 * HEARTBEAT):
+            await near.watch.until(False)
+        assert near.watch.up
 
 
-async def test_an_ordered_lane_stays_in_order_across_a_reconnect(context, tmp_path):
+@pytest.mark.parametrize("n", [10, 300])
+async def test_an_ordered_lane_delivers_every_key_once_in_order_across_a_reconnect(context, tmp_path, n):
     """
-    Keys sent before the freeze, during it, after the heartbeats dropped
-    the peer, and after it came back. All of them come back, once each:
-    the dialling end keeps its queue across a reconnect, and the frozen
-    end still had what it was sent. A far end that restarts has neither.
+    `n` keys before the freeze, `n` during it, `n` after the heartbeats
+    dropped the peer and `n` after it came back, each echoed by the far end.
 
-    ZeroMQ alone gives them back out of order. Measured:
-    `0..11, 20, 12, 21, 13, ... 27, 19, 28, 29, 30..39`. Keys 12 to 19 sat
-    in the old connection when the frozen end woke, and 20 to 29 in the
-    new one, and the binding DEALER took from both in turn. The numbers
-    `zmqlab.order` puts on each message restore the order.
+    ZeroMQ alone both reorders and loses here (`zmqlab.reliable`): the
+    echoes the far end sent first after it woke went into the connection
+    the near end had already closed, in 2 runs of 10.
     """
     base = tmp_path / "far"
     echoed: list[int] = []
     arrived = anyio.Event()
 
-    async with a_far_end(base) as far:
-        near = Link(context, base, End.DIALS, heartbeat=HEARTBEAT)
+    async with (
+        a_far_end(base) as far,
+        opened(context, base, End.DIALS, heartbeat=HEARTBEAT, resend_after=3 * HEARTBEAT) as near,
+    ):
 
         async def hears() -> None:
             nonlocal arrived
@@ -118,30 +102,36 @@ async def test_an_ordered_lane_stays_in_order_across_a_reconnect(context, tmp_pa
                 arrived.set()
                 arrived = anyio.Event()
 
-        async def until_echoed(numbers: range) -> None:
-            while not set(numbers) <= set(echoed):
+        async def until_echoed(count: int) -> None:
+            while len(echoed) < count:
                 await arrived.wait()
 
         async def sends(numbers: range) -> None:
             for number in numbers:
                 await near.send(Kind.KEY, b"%d" % number)
 
-        async with watched(near) as watch, anyio.create_task_group() as tasks:
+        async with anyio.create_task_group() as tasks:
             tasks.start_soon(hears)
             with anyio.fail_after(5):
-                await watch.until(True)
-                await sends(range(10))
-                await until_echoed(range(10))
+                await near.watch.until(True)
+                await sends(range(n))
+                await until_echoed(n)
             far.send_signal(signal.SIGSTOP)
-            await sends(range(10, 20))
+            await sends(range(n, 2 * n))
             with anyio.fail_after(10 * HEARTBEAT):
-                await watch.until(False)
-            await sends(range(20, 30))
+                await near.watch.until(False)
+            await sends(range(2 * n, 3 * n))
             far.send_signal(signal.SIGCONT)
             with anyio.fail_after(5):
-                await watch.until(True)
-                await sends(range(30, 40))
-                await until_echoed(range(30, 40))
+                await near.watch.until(True)
+                await sends(range(3 * n, 4 * n))
+            with anyio.move_on_after(5):
+                await until_echoed(4 * n)
             tasks.cancel_scope.cancel()
 
-    assert echoed == list(range(40)), "every key, once, in order: %s" % (echoed,)
+        in_order = near.in_order[Lane.INPUT]
+        assert echoed == list(range(4 * n)), "every key once, in order: got %d, near expects %d, holds %s" % (
+            len(echoed),
+            in_order.expected,
+            sorted(in_order.held)[:20],
+        )
