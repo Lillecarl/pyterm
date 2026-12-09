@@ -1,0 +1,182 @@
+"""A carrier in one WebSocket, for browsers and for proxies that pass WebSockets.
+
+The mux inside travels as gRPC messages, as in a tunnel call, and each
+message is one binary WebSocket message. An edge node can so move a carrier
+between a WebSocket and a tunnel call message by message, without reading the
+mux.
+
+The handshake asks for `SUBPROTOCOL` at `PATH`; a server refuses anything
+else. nginx passes the upgrade with `proxy_http_version 1.1` and the
+`Upgrade` and `Connection` headers set, and resets a quiet socket after
+`proxy_read_timeout`, 60 s by default, as it does a tunnel call.
+"""
+
+from __future__ import annotations
+
+import collections
+import contextlib
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Final
+
+import anyio
+import anyio.abc
+from wsproto import ConnectionType, WSConnection
+from wsproto.connection import ConnectionState
+from wsproto.events import (
+    AcceptConnection,
+    BytesMessage,
+    CloseConnection,
+    Event,
+    Ping,
+    RejectConnection,
+    Request,
+)
+from wsproto.utilities import LocalProtocolError, RemoteProtocolError
+
+from pywire.mux import LINK_ERRORS, Mux, Settings, Side
+from pywire.tunnel import Messages, MessageServer
+
+PATH: Final = "/pywire.Mux/Socket"
+SUBPROTOCOL: Final = "pywire.mux"
+
+HANDSHAKE_WAIT: Final = 10.0
+"""How long a server waits for a connection to finish its handshake."""
+
+CLOSE_WAIT: Final = 1.0
+"""How long a close waits to send its close frame before it drops the link."""
+
+NORMAL_CLOSURE: Final = 1000
+
+
+class WebSocket(anyio.abc.ByteStream):
+    """One open WebSocket: each send is one binary message, and a receive gives a message's bytes as they come.
+
+    A message's edges are not kept: what is inside keeps its own.
+    """
+
+    def __init__(self, link: anyio.abc.ByteStream, ws: WSConnection, events: collections.deque[Event]) -> None:
+        self._link = link
+        self._ws = ws
+        self._events = events
+        self._pending = b""
+        # A receive answers pings and closes, so a send can come from either side's task.
+        self._sending = anyio.Lock()
+
+    async def _send(self, event: Event) -> None:
+        async with self._sending:
+            try:
+                out = self._ws.send(event)
+            except LocalProtocolError as exc:
+                raise anyio.ClosedResourceError from exc
+            await self._link.send(out)
+
+    async def send(self, item: bytes) -> None:
+        await self._send(BytesMessage(data=item))
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        while not self._pending:
+            if not self._events:
+                data = await self._link.receive()
+                try:
+                    self._ws.receive_data(data)
+                except RemoteProtocolError as exc:
+                    raise anyio.BrokenResourceError("the peer broke the WebSocket protocol") from exc
+                self._events.extend(self._ws.events())
+                continue
+            match self._events.popleft():
+                case BytesMessage(data=data):
+                    self._pending = bytes(data)
+                case Ping() as ping:
+                    await self._send(ping.response())
+                case CloseConnection() as close:
+                    if self._ws.state is ConnectionState.REMOTE_CLOSING:
+                        with contextlib.suppress(*LINK_ERRORS):
+                            await self._send(close.response())
+                    raise anyio.EndOfStream
+                case other:
+                    raise anyio.BrokenResourceError("the peer sent %s, not bytes" % (type(other).__name__,))
+        data, self._pending = self._pending[:max_bytes], self._pending[max_bytes:]
+        return data
+
+    async def send_eof(self) -> None:
+        """A close frame: the peer may still send until it answers with its own."""
+        await self._send(CloseConnection(code=NORMAL_CLOSURE))
+
+    async def aclose(self) -> None:
+        if self._ws.state is ConnectionState.OPEN:
+            with contextlib.suppress(*LINK_ERRORS), anyio.move_on_after(CLOSE_WAIT, shield=True):
+                await self.send_eof()
+        await self._link.aclose()
+
+
+async def _handshake_step(link: anyio.abc.ByteStream, ws: WSConnection) -> collections.deque[Event]:
+    """The events one more read of *link* gives."""
+    try:
+        ws.receive_data(await link.receive())
+    except anyio.EndOfStream:
+        raise anyio.BrokenResourceError("the link closed during the WebSocket handshake") from None
+    return collections.deque(ws.events())
+
+
+async def connecting(link: anyio.abc.ByteStream, host: str) -> WebSocket:
+    """Open a WebSocket to `PATH` on *link*. *host* goes in the request's Host header."""
+    ws = WSConnection(ConnectionType.CLIENT)
+    await link.send(ws.send(Request(host=host, target=PATH, subprotocols=[SUBPROTOCOL])))
+    try:
+        while True:
+            events = await _handshake_step(link, ws)
+            while events:
+                match events.popleft():
+                    case AcceptConnection(subprotocol=subprotocol) if subprotocol == SUBPROTOCOL:
+                        # Messages the server sent at once came in the same read.
+                        return WebSocket(link, ws, events)
+                    case AcceptConnection(subprotocol=subprotocol):
+                        raise anyio.BrokenResourceError("the server speaks %r, not %r" % (subprotocol, SUBPROTOCOL))
+                    case RejectConnection(status_code=status):
+                        raise anyio.BrokenResourceError("HTTP status %d" % (status,))
+    except RemoteProtocolError as exc:
+        raise anyio.BrokenResourceError("the server broke the WebSocket handshake") from exc
+
+
+async def accepting(link: anyio.abc.ByteStream) -> WebSocket:
+    """Take a WebSocket handshake on *link*; refuse one for another path or subprotocol."""
+    ws = WSConnection(ConnectionType.SERVER)
+    try:
+        while True:
+            for event in await _handshake_step(link, ws):
+                match event:
+                    case Request(target=target, subprotocols=offered) if target == PATH and SUBPROTOCOL in offered:
+                        await link.send(ws.send(AcceptConnection(subprotocol=SUBPROTOCOL)))
+                        # The accept starts the connection, which reads what came after the request.
+                        return WebSocket(link, ws, collections.deque(ws.events()))
+                    case Request(target=target):
+                        status = 400 if target == PATH else 404
+                        await link.send(ws.send(RejectConnection(status_code=status)))
+                        raise anyio.BrokenResourceError("refused a WebSocket for %s" % (target,))
+    except RemoteProtocolError as exc:
+        if exc.event_hint is not None:
+            with contextlib.suppress(*LINK_ERRORS, LocalProtocolError):
+                await link.send(ws.send(exc.event_hint))
+        raise anyio.BrokenResourceError("the client broke the WebSocket handshake") from exc
+
+
+@asynccontextmanager
+async def dialing(link: anyio.abc.ByteStream, host: str, settings: Settings | None = None) -> AsyncIterator[Mux]:
+    """A carrier in one WebSocket over *link*, for the life of the block."""
+    async with Mux.over(Messages(await connecting(link, host)), Side.DIALER, settings) as mux:
+        yield mux
+
+
+class WebSocketServer(MessageServer):
+    """Each connection that opens a WebSocket is a carrier."""
+
+    async def _serve_link(self, link: anyio.abc.ByteStream) -> None:
+        try:
+            with anyio.fail_after(HANDSHAKE_WAIT):
+                socket = await accepting(link)
+        except (*LINK_ERRORS, TimeoutError):
+            self.refused += 1
+            await link.aclose()
+            return
+        await self._offer(socket)

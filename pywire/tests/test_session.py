@@ -8,12 +8,13 @@ import tempfile
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
+from typing import get_args
 
 import anyio
 import pytest
-from conftest import CARRIERS, Network, Sever, a_tunnel_network
+from conftest import CARRIERS, MessageKind, Network, Sever, a_message_network
 
-from pywire import tunnel
+from pywire import tunnel, websocket
 from pywire.carrier import Arrivals, Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, MuxArrivals, Side
@@ -21,6 +22,7 @@ from pywire.session import Channel, Session, SessionLost, SessionServer, Setting
 from pywire.signal import Signal
 from pywire.sockets import Sockets, SocketsServer
 from pywire.tunnel import TunnelServer
+from pywire.websocket import WebSocketServer
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,14 +386,20 @@ async def test_an_idle_healthy_carrier_outlives_many_heartbeats(listener_heartbe
             assert sessions.dialer.carriers == sessions.listener.carriers == 1
 
 
+@pytest.mark.parametrize("kind", get_args(MessageKind))
 @pytest.mark.parametrize(
     ("heartbeat", "steady"), [pytest.param(0.2, True, id="beats"), pytest.param(3.0, False, id="quiet")]
 )
-async def test_the_heartbeat_keeps_a_tunnel_through_nginx_open(heartbeat: float, steady: bool) -> None:
-    """nginx resets a call quiet for its timeouts, 1 s here. A heartbeat under that keeps the tunnel; one over it redials."""
+async def test_the_heartbeat_keeps_a_carrier_through_nginx_open(
+    kind: MessageKind, heartbeat: float, steady: bool
+) -> None:
+    """nginx resets a call or a WebSocket quiet for its timeouts, 1 s here.
+
+    A heartbeat under that keeps the carrier; one over it redials.
+    """
     settings = Settings(heartbeat=heartbeat, heartbeat_timeout=heartbeat * 4)
     with anyio.fail_after(10):
-        async with a_session_over(a_tunnel_network(proxied=True, timeout="1s"), settings) as sessions:
+        async with a_session_over(a_message_network(kind, proxied=True, timeout="1s"), settings) as sessions:
             near = await sessions.dialer.open("c")
             await near.send(b"before")
             far = await sessions.listener.accept()
@@ -470,7 +478,7 @@ async def test_a_listener_that_forgot_the_session_ends_it() -> None:
                     await channel.receive()
 
 
-@pytest.mark.parametrize("kind", ["sockets", "mux", "tunnel"])
+@pytest.mark.parametrize("kind", ["sockets", "mux", "tunnel", "websocket"])
 async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
     """A server that takes carriers from a listener carries a session across a lost one, and ends with the listener."""
     with anyio.fail_after(10), tempfile.TemporaryDirectory() as where:
@@ -486,6 +494,9 @@ async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
             elif kind == "tunnel":
                 async with TunnelServer.serving(listener) as tunnels:
                     yield tunnels
+            elif kind == "websocket":
+                async with WebSocketServer.serving(listener) as sockets:
+                    yield sockets
             else:
                 async with listener:
                     yield MuxArrivals(listener)
@@ -502,6 +513,11 @@ async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
             elif kind == "tunnel":
                 link = await anyio.connect_unix(path)
                 async with tunnel.dialing(link) as mux:
+                    severs.append(link.aclose)
+                    yield mux
+            elif kind == "websocket":
+                link = await anyio.connect_unix(path)
+                async with websocket.dialing(link, "localhost") as mux:
                     severs.append(link.aclose)
                     yield mux
             else:

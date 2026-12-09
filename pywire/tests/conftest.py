@@ -9,13 +9,14 @@ import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 import anyio
 import anyio.abc
 import pytest
 from ssh_servers import SSHD, Connect, an_asyncssh_server, an_openssh_server
 
-from pywire import ssh, tunnel
+from pywire import ssh, tunnel, websocket
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Settings, Side
@@ -236,10 +237,18 @@ http {{
     client_body_timeout {timeout};
     grpc_read_timeout {timeout};
     grpc_send_timeout {timeout};
+    proxy_read_timeout {timeout};
+    proxy_send_timeout {timeout};
     server {{
         listen unix:{where}/front;
         http2 on;
         location / {{ grpc_pass grpc://unix:{where}/back; }}
+        location = {websocket} {{
+            proxy_pass http://unix:{where}/ws;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection upgrade;
+        }}
     }}
 }}
 """
@@ -252,12 +261,13 @@ def needs_nginx() -> None:
 
 @asynccontextmanager
 async def an_nginx(where: str, timeout: str = "1h") -> AsyncIterator[str]:
-    """nginx as a gRPC proxy from `where/front` to `where/back`, configured as a deployment has to be.
+    """nginx from `where/front`, configured as a deployment has to be: gRPC to `where/back`, WebSockets to `where/ws`.
 
-    *timeout* is how long a call may stay quiet, each way.
+    *timeout* is how long a call or a WebSocket may stay quiet, each way.
     """
     needs_nginx()
-    await anyio.Path(f"{where}/nginx.conf").write_text(NGINX_CONF.format(where=where, timeout=timeout))
+    conf = NGINX_CONF.format(where=where, timeout=timeout, websocket=websocket.PATH)
+    await anyio.Path(f"{where}/nginx.conf").write_text(conf)
     command = [NGINX, "-e", "stderr", "-p", where, "-c", f"{where}/nginx.conf"]
     async with await anyio.open_process(command, stdout=None, stderr=None) as nginx:
         try:
@@ -274,8 +284,16 @@ async def an_nginx(where: str, timeout: str = "1h") -> AsyncIterator[str]:
             nginx.terminate()
 
 
-def a_tunnel_network(proxied: bool, timeout: str = "1h") -> Network:
-    """Each dial is a tunnel call on a unix socket of its own, straight to the server or through nginx."""
+MessageKind = Literal["tunnel", "websocket"]
+
+
+def a_message_network(kind: MessageKind, proxied: bool, timeout: str = "1h") -> Network:
+    """Each dial is a tunnel call or a WebSocket on a unix socket of its own, straight to the server or through nginx."""
+    server_class = tunnel.TunnelServer if kind == "tunnel" else websocket.WebSocketServer
+    back = "back" if kind == "tunnel" else "ws"
+
+    def dialing(link: anyio.abc.ByteStream) -> AbstractAsyncContextManager[Mux]:
+        return tunnel.dialing(link) if kind == "tunnel" else websocket.dialing(link, "localhost")
 
     @asynccontextmanager
     async def make(serve: Serve) -> AsyncIterator[Dial]:
@@ -283,11 +301,11 @@ def a_tunnel_network(proxied: bool, timeout: str = "1h") -> Network:
             needs_nginx()
         with tempfile.TemporaryDirectory() as where:
             async with (
-                tunnel.TunnelServer.serving(await anyio.create_unix_listener(f"{where}/back")) as server,
+                server_class.serving(await anyio.create_unix_listener(f"{where}/{back}")) as server,
                 anyio.create_task_group() as tasks,
                 AsyncExitStack() as stack,
             ):
-                front = await stack.enter_async_context(an_nginx(where, timeout)) if proxied else f"{where}/back"
+                front = await stack.enter_async_context(an_nginx(where, timeout)) if proxied else f"{where}/{back}"
 
                 async def run(arrival: AbstractAsyncContextManager[Mux]) -> None:
                     async with arrival as mux:
@@ -302,7 +320,7 @@ def a_tunnel_network(proxied: bool, timeout: str = "1h") -> Network:
                 @asynccontextmanager
                 async def dial() -> AsyncIterator[Dialed]:
                     link = await anyio.connect_unix(front)
-                    async with tunnel.dialing(link) as mux:
+                    async with dialing(link) as mux:
                         yield Dialed(mux, link.aclose)
 
                 yield dial
@@ -313,8 +331,11 @@ def a_tunnel_network(proxied: bool, timeout: str = "1h") -> Network:
 
 CARRIERS: dict[str, Network] = {
     **{f"mux-{link}": _a_mux_network(link) for link in LINKS},
-    "tunnel-unix": a_tunnel_network(proxied=False),
-    "tunnel-nginx": a_tunnel_network(proxied=True),
+    **{
+        f"{kind}-{way}": a_message_network(kind, proxied=way == "nginx")
+        for kind in get_args(MessageKind)
+        for way in ("unix", "nginx")
+    },
     "sockets-unix": _a_sockets_network,
     "ssh-asyncssh": _an_ssh_network(an_asyncssh_server),
     "ssh-openssh": _an_ssh_network(_an_openssh_server),
