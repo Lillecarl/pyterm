@@ -70,9 +70,13 @@ class Messages(anyio.abc.ByteStream):
 @asynccontextmanager
 async def dialing(link: anyio.abc.ByteStream, settings: Settings | None = None) -> AsyncIterator[Mux]:
     """A carrier in one tunnel call over *link*, for the life of the block."""
-    async with Mux.over(link, Side.DIALER, OUTER) as outer:
-        async with Mux.over(Messages(await outer.open(TUNNEL)), Side.DIALER, settings) as inner:
-            yield inner
+    async with Mux.over(link, Side.DIALER, OUTER) as outer, inside(await outer.open(TUNNEL), settings) as inner:
+        yield inner
+
+
+def inside(call: anyio.abc.ByteStream, settings: Settings | None = None) -> AbstractAsyncContextManager[Mux]:
+    """The dialer's carrier in *call*, a tunnel call that some carrier opened, for the life of the block."""
+    return Mux.over(Messages(call), Side.DIALER, settings)
 
 
 class MessageServer:
