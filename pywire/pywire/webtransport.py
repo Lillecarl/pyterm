@@ -13,6 +13,7 @@ Length-Prefixed-Message, as `pywire.sockets` greets.
 from __future__ import annotations
 
 import dataclasses
+import math
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import ClassVar, Final
@@ -23,6 +24,7 @@ import msgspec
 from aioquic.h3.events import DataReceived, H3Event, HeadersReceived, WebTransportStreamDataReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
+from aioquic.quic.events import QuicEvent, StreamDataReceived
 
 from pywire import quic
 from pywire.framing import PREFIX, UNCOMPRESSED, frame
@@ -48,6 +50,18 @@ _greeting = msgspec.msgpack.Decoder(Greeting)
 class Settings(quic.Settings):
     greeting_limit: int = 4096
     """Bytes a lane's greeting may take."""
+    greeting_timeout: float = 10.0
+    """Seconds a lane's greeting may take. A stream past it is refused, so silent streams hold no stream slots."""
+
+
+@dataclass(slots=True)
+class _Greeting:
+    """The first bytes of a stream the peer opened, until its greeting is whole."""
+
+    deadline: float
+    data: bytearray = dataclasses.field(default_factory=bytearray)
+    begun: bool = False
+    """HTTP/3 has parsed the stream's header. Until then only QUIC knows of it."""
 
 
 class Transport(quic.Connection):
@@ -67,8 +81,8 @@ class Transport(quic.Connection):
     ) -> None:
         super().__init__(quic_connection, send, settings, server)
         self._session: int | None = None
-        self._greetings: dict[int, bytearray] = {}
-        """The first bytes of streams the peer opened, until their greeting is whole."""
+        self._greetings: dict[int, _Greeting] = {}
+        """In arrival order, so the first holds the earliest deadline."""
         self._newest: dict[int, int] = {}
         """The peer's newest stream of each kind (`ident & 3`). One above it is new; one below it, only if unseen."""
         self._unseen: set[int] = set()
@@ -144,18 +158,35 @@ class Transport(quic.Connection):
 
     # Lanes the peer opens.
 
-    def _is_new(self, ident: int) -> bool:
+    def _is_unseen(self, ident: int) -> bool:
         """Whether *ident* is a stream of the peer's that this side has never seen, rather than one it dropped."""
+        kind = ident & 3
+        return ident in self._unseen or ident > self._newest.get(kind, kind - 4)
+
+    def _see(self, ident: int) -> None:
         if ident in self._unseen:
             self._unseen.discard(ident)
-            return True
+            return
         kind = ident & 3
         newest = self._newest.get(kind, kind - 4)
-        if ident <= newest:
-            return False
         self._unseen.update(range(newest + 4, ident, 4))
         self._newest[kind] = ident
-        return True
+
+    def _opening(self, ident: int) -> None:
+        """QUIC delivered bytes of *ident*. A bidirectional stream the peer opens starts its greeting's deadline here.
+
+        HTTP/3 reports nothing of a WebTransport stream until its header is
+        whole, and a stream with only its header holds a stream slot as well.
+        """
+        if (
+            ident & 3 != (1 if self._client else 0)
+            or ident == self._session
+            or ident in self._lanes
+            or ident in self._greetings
+            or not self._is_unseen(ident)
+        ):
+            return
+        self._greetings[ident] = _Greeting(anyio.current_time() + self.settings.greeting_timeout)
 
     def _stream_data(self, ident: int, data: bytes, ended: bool, session: int) -> None:
         if (lane := self._lanes.get(ident)) is not None:
@@ -166,15 +197,20 @@ class Transport(quic.Connection):
                 if lane._eof_sent:
                     self._forget(lane)
             return
-        if ident not in self._greetings:
-            if (ident & 1) == (0 if self._client else 1) or not self._is_new(ident):
+        greeting = self._greetings.get(ident)
+        if greeting is None or not greeting.begun:
+            if (ident & 1) == (0 if self._client else 1) or not self._is_unseen(ident):
                 # A lane this side dropped: its reset is on the way.
                 return
+            self._see(ident)
             # A unidirectional stream cannot carry a lane, which goes both ways.
             if ident & 2 or session != self._session:
                 self._refuse(ident)
                 return
-        pending = self._greetings.setdefault(ident, bytearray())
+            if greeting is None:
+                greeting = self._greetings[ident] = _Greeting(anyio.current_time() + self.settings.greeting_timeout)
+            greeting.begun = True
+        pending = greeting.data
         pending += data
         if len(pending) >= PREFIX.size:
             flags, length = PREFIX.unpack_from(pending)
@@ -207,12 +243,32 @@ class Transport(quic.Connection):
         if ended:
             lane._ended()
 
+    def _deadline(self) -> float:
+        return next((greeting.deadline for greeting in self._greetings.values()), math.inf)
+
+    def _expire(self, now: float) -> None:
+        for ident, greeting in list(self._greetings.items()):
+            if greeting.deadline > now:
+                return
+            self._refuse(ident)
+
+    def _settle(self, ident: int) -> None:
+        """Count *ident* seen, so bytes still on the way open nothing."""
+        self._greetings.pop(ident, None)
+        if self._is_unseen(ident):
+            self._see(ident)
+
     def _refuse(self, ident: int) -> None:
         self.refused += 1
-        self._greetings.pop(ident, None)
+        self._settle(ident)
         self._end_stream(ident, CANCELLED)
 
     # Events.
+
+    def _quic_event(self, event: QuicEvent) -> None:
+        super()._quic_event(event)
+        if isinstance(event, StreamDataReceived):
+            self._opening(event.stream_id)
 
     def _reset(self, ident: int, code: int) -> None:
         if ident == self._session:
@@ -225,6 +281,8 @@ class Transport(quic.Connection):
             case WebTransportStreamDataReceived(stream_id=ident, data=data, stream_ended=ended, session_id=session):
                 self._stream_data(ident, data, ended, session)
             case HeadersReceived(stream_id=ident, headers=headers, stream_ended=ended, is_trailers=trailers):
+                # A request, not a lane: it has no greeting.
+                self._settle(ident)
                 if not trailers:
                     self._headers(ident, dict(headers))
                 if ended and ident == self._session:

@@ -92,6 +92,38 @@ async def test_a_bad_greeting_is_refused(first: bytes) -> None:
             await still_works(dialer, listener)
 
 
+@pytest.mark.parametrize(
+    "first",
+    [pytest.param(b"", id="nothing"), pytest.param(struct.pack(">BI", 0, 9) + b"part", id="part")],
+)
+async def test_a_greeting_that_never_finishes_is_refused(first: bytes) -> None:
+    """A silent stream holds one of QUIC's stream slots, so it gets a deadline."""
+    with anyio.fail_after(5):
+        async with a_session(Settings(greeting_timeout=0.2)) as (dialer, listener):
+            raw = a_raw_stream(dialer, first)
+            with pytest.raises(anyio.BrokenResourceError):
+                await raw.receive()
+            assert listener.refused == 1
+            assert not listener._greetings
+            await still_works(dialer, listener)
+
+
+async def test_a_stream_with_half_a_header_is_refused() -> None:
+    """HTTP/3 reports nothing of it, but it holds a stream slot all the same."""
+    with anyio.fail_after(5):
+        async with a_session(Settings(greeting_timeout=0.2)) as (dialer, listener):
+            ident = dialer._quic.get_next_available_stream_id()
+            # The first byte of the two that encode WebTransport's stream type, 0x41.
+            dialer._quic.send_stream_data(ident, b"\x40")
+            raw = dialer._lanes[ident] = QuicLane(dialer, ident, "raw")
+            dialer._wake()
+            with pytest.raises(anyio.BrokenResourceError):
+                await raw.receive()
+            assert listener.refused == 1
+            assert not listener._greetings
+            await still_works(dialer, listener)
+
+
 async def test_a_unidirectional_stream_is_refused() -> None:
     """A lane goes both ways, so a greeting on a one-way stream opens none."""
     with anyio.fail_after(5):

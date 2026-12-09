@@ -280,6 +280,13 @@ class Connection:
 
     # What a subclass says.
 
+    def _deadline(self) -> float:
+        """When the subclass next has timed work: the writer calls `_expire` then."""
+        return math.inf
+
+    def _expire(self, now: float) -> None:
+        pass
+
     async def _start(self, authority: str) -> None:
         """Open the carrier on a dialer's connection, whose handshake has begun."""
         raise NotImplementedError
@@ -408,9 +415,12 @@ class Connection:
             self._idle = True
             self._flushed.fire()
             self._unsent()
+            if (deadline := self._deadline()) <= anyio.current_time():
+                self._expire(anyio.current_time())
+                continue
             timer = self._quic.get_timer()
             ping_at = self._last_sent + self.settings.keepalive
-            wake_at = min(ping_at, math.inf if timer is None else timer)
+            wake_at = min(ping_at, deadline, math.inf if timer is None else timer)
             with anyio.move_on_after(wake_at - anyio.current_time()) as waited:
                 await self._outgoing.wait()
             if not waited.cancelled_caught:
