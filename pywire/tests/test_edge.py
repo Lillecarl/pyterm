@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import socket
 import tempfile
 
@@ -12,6 +13,7 @@ from test_websocket import _to_the_end, a_raw_client
 
 from pywire import edge, websocket
 from pywire.framing import frame
+from pywire.tunnel import TunnelServer
 from pywire.websocket import WebSocketServer
 
 
@@ -90,3 +92,28 @@ async def test_an_upstream_too_slow_to_open_closes_its_carrier(monkeypatch: pyte
                 await websocket.connecting(link, "localhost")
                 assert (await _to_the_end(link)).startswith(b"\x88")
             tasks.cancel_scope.cancel()
+
+
+async def test_a_tunnel_upstream_that_restarts_is_dialed_again() -> None:
+    with anyio.fail_after(5), tempfile.TemporaryDirectory() as where:
+        path = f"{where}/up"
+        connect = functools.partial(anyio.connect_unix, path)
+        async with edge.TunnelOpener.running(connect, edge.Redial(delay=0.01)) as opener:
+            for _ in range(2):
+                async with TunnelServer.serving(await anyio.create_unix_listener(path)) as server:
+                    async with await opener() as call, await server.accept_stream() as arrived:
+                        await call.send(frame(b"hi"))
+                        assert await arrived.receive() == frame(b"hi")
+
+
+async def test_a_silent_tunnel_upstream_is_dialed_again() -> None:
+    with anyio.fail_after(5), tempfile.TemporaryDirectory() as where:
+        path = f"{where}/up"
+        settings = edge.Redial(delay=0.01, heartbeat=0.05, heartbeat_timeout=0.1)
+        async with (
+            await anyio.create_unix_listener(path) as listener,
+            edge.TunnelOpener.running(functools.partial(anyio.connect_unix, path), settings) as opener,
+        ):
+            async with await listener.accept():
+                async with await listener.accept():
+                    assert isinstance(opener.last_failure, TimeoutError)

@@ -375,8 +375,8 @@ async def an_opener(kind: MessageKind, path: str) -> AsyncIterator[edge.Opener]:
     """Opens streams of *kind* to *path*: tunnel calls on one link, or a WebSocket on a link each."""
     match kind:
         case "tunnel":
-            async with Mux.over(await anyio.connect_unix(path), Side.DIALER, tunnel.OUTER) as outer:
-                yield functools.partial(outer.open, tunnel.TUNNEL)
+            async with edge.TunnelOpener.running(functools.partial(anyio.connect_unix, path)) as opener:
+                yield opener
         case "websocket":
 
             async def open_websocket() -> anyio.abc.ByteStream:

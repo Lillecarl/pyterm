@@ -13,7 +13,9 @@ through a gRPC balancer, or the other way round.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Final
 
 import anyio
@@ -21,8 +23,9 @@ import anyio.abc
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from pywire.framing import FramingError, frame, read_message
-from pywire.mux import LINK_ERRORS
-from pywire.tunnel import MAX_MESSAGE, MessageServer
+from pywire.mux import LINK_ERRORS, Mux, Side
+from pywire.signal import Signal
+from pywire.tunnel import MAX_MESSAGE, OUTER, TUNNEL, MessageServer
 
 OPEN_WAIT: Final = 10.0
 """How long a carrier waits for its upstream stream to open before the edge closes it."""
@@ -35,6 +38,86 @@ CARRIER_ENDS: Final = (*LINK_ERRORS, anyio.IncompleteRead, FramingError)
 
 Opener = Callable[[], Awaitable[anyio.abc.ByteStream]]
 """Opens one upstream stream of gRPC messages: a tunnel call, or a WebSocket."""
+
+Connect = Callable[[], Awaitable[anyio.abc.ByteStream]]
+"""Opens one link to the upstream: a socket, or a TLS stream on one."""
+
+
+@dataclass(frozen=True, slots=True)
+class Redial:
+    delay: float = 0.05
+    """The first wait before a redial; it doubles up to `delay_max`."""
+    delay_max: float = 2.0
+    heartbeat: float = 5.0
+    """Seconds between pings on the outer mux."""
+    heartbeat_timeout: float = 15.0
+    """A ping that takes longer than this marks the outer link dead, though no error came."""
+
+
+class TunnelOpener:
+    """Opens tunnel calls on one outer mux, and dials a new one when it dies.
+
+    Every carrier of an edge with a tunnel upstream is a call on this one mux.
+    Without a redial, one lost link would refuse every carrier after it. Make
+    one with `TunnelOpener.running`.
+    """
+
+    def __init__(self, connect: Connect, settings: Redial) -> None:
+        self.settings = settings
+        self.dials = 0
+        """Outer muxes this opener has started, the first included."""
+        self.last_failure: BaseException | None = None
+        """Why the last outer mux died, or the last dial failed."""
+        self._connect = connect
+        self._outer: Mux | None = None
+        self._changed = Signal()
+
+    @classmethod
+    @asynccontextmanager
+    async def running(cls, connect: Connect, settings: Redial | None = None) -> AsyncIterator[TunnelOpener]:
+        """Keep an outer mux over what *connect* opens, for the life of the block."""
+        opener = cls(connect, settings or Redial())
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(opener._keep)
+            try:
+                yield opener
+            finally:
+                tasks.cancel_scope.cancel()
+
+    async def __call__(self) -> anyio.abc.ByteStream:
+        """A new tunnel call. It waits while the outer mux is down; the edge's `OPEN_WAIT` bounds that."""
+        while True:
+            outer = self._outer
+            if outer is not None and outer.failure is None:
+                with contextlib.suppress(*LINK_ERRORS):
+                    return await outer.open(TUNNEL)
+            await self._changed.wait()
+
+    async def _keep(self) -> None:
+        delay = self.settings.delay
+        while True:
+            self.dials += 1
+            try:
+                async with Mux.over(await self._connect(), Side.DIALER, OUTER) as outer:
+                    self._outer = outer
+                    self._changed.fire()
+                    delay = self.settings.delay
+                    self.last_failure = await self._watch(outer)
+            except* Exception as group:
+                # Whatever the connect or the watch raises is one lost outer mux, kept for the report.
+                self.last_failure = group.exceptions[0]
+            self._outer = None
+            self._changed.fire()
+            await anyio.sleep(delay)
+            delay = min(delay * 2, self.settings.delay_max)
+
+    async def _watch(self, outer: Mux) -> BaseException:
+        """Return once *outer* stops; raise if it goes silent."""
+        while True:
+            with anyio.move_on_after(self.settings.heartbeat):
+                return await outer.stopped()
+            with anyio.fail_after(self.settings.heartbeat_timeout):
+                await outer.ping()
 
 
 async def _pump(source: anyio.abc.ByteStream, sink: anyio.abc.ByteStream) -> None:

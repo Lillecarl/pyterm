@@ -258,6 +258,7 @@ class Mux:
         self._accept_send, self._accept_receive = anyio.create_memory_object_stream[MuxStream](settings.pending_opens)
         self._pings: dict[bytes, anyio.Event] = {}
         self._failure: BaseException | None = None
+        self._stopped = anyio.Event()
 
     @classmethod
     @asynccontextmanager
@@ -302,6 +303,13 @@ class Mux:
     @property
     def failure(self) -> BaseException | None:
         """Why the mux stopped: the link broke, the peer broke the protocol, or it closed."""
+        return self._failure
+
+    async def stopped(self) -> BaseException:
+        """Wait until the mux stops, and say why."""
+        await self._stopped.wait()
+        if self._failure is None:
+            raise RuntimeError("the mux stopped with no failure")
         return self._failure
 
     async def open(self, label: str) -> MuxStream:
@@ -573,6 +581,7 @@ class Mux:
         if self._failure is not None:
             return
         self._failure = failure
+        self._stopped.set()
         for stream in self._streams.values():
             stream._break(failure, discard=False)
         self._streams.clear()
