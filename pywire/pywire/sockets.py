@@ -9,6 +9,10 @@ connection is the carrier's link, and either side closes the carrier when it
 ends. `Announce` names the dialer's own listener, where the listener opens
 lanes back, so one `SocketsServer` serves any number of dialers. Every other
 connection starts with a `Greeting` that names its carrier and its label.
+
+The listener resolves that name through its `Backs`. `BackDirectory` is the
+one to use when a dialer is anybody but the listener itself: a name reaches
+only a socket in one directory, and the file goes when its carrier closes.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ import secrets
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import anyio
 import anyio.abc
@@ -33,7 +37,7 @@ from pywire.framing import FramingError, frame, read_message
 class Announce(msgspec.Struct, frozen=True, tag="announce"):
     carrier: str
     back: str
-    """Where the listener connects to open a lane. Its `connect_back` decides what that may reach."""
+    """Where the listener connects to open a lane. Its `Backs` decide what that may reach."""
 
 
 class Welcome(msgspec.Struct, frozen=True, tag="welcome"):
@@ -57,6 +61,53 @@ class Settings:
     """Seconds a new connection has to say what it is, and a dialer waits for its `Welcome`."""
     greeting_limit: int = 4096
     """Bytes a greeting may take."""
+
+
+class Backs(Protocol):
+    """How a listener reaches the back socket a dialer announced."""
+
+    def connectable(self, back: str) -> anyio.abc.ByteStreamConnectable:
+        """Where lanes for *back* go. Raise `ValueError` to refuse the dialer."""
+        ...
+
+    async def release(self, back: str) -> None:
+        """The carrier that announced *back* closed."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class BackDirectory:
+    """A back socket is a name in *path*, a directory the listener owns that holds nothing else.
+
+    Each file goes when its carrier closes. A dialer over SSH needs that:
+    OpenSSH leaves the file of a forward behind, one per redial.
+    """
+
+    path: str
+
+    def connectable(self, back: str) -> anyio.abc.ByteStreamConnectable:
+        if not back or back in {".", ".."} or "/" in back or "\0" in back:
+            raise ValueError("a back socket is a name in %s, not %r" % (self.path, back))
+        return anyio.UNIXConnectable(f"{self.path}/{back}")
+
+    async def release(self, back: str) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            await anyio.Path(self.path, back).unlink()
+
+
+@dataclass(frozen=True, slots=True)
+class AnyPath:
+    """A back socket is any Unix path the dialer names, and stays when its carrier closes.
+
+    Only for a dialer that the listener trusts as itself: the listener
+    connects wherever the dialer says.
+    """
+
+    def connectable(self, back: str) -> anyio.abc.ByteStreamConnectable:
+        return anyio.UNIXConnectable(back)
+
+    async def release(self, back: str) -> None:
+        await anyio.lowlevel.checkpoint()
 
 
 class SocketLane(Lane):
@@ -170,7 +221,8 @@ class Sockets:
         """Stop accepting, close every lane, and drop the link, which closes the peer's side too."""
         self._closed = True
         if self._server is not None:
-            self._server.carriers.pop(self.ident, None)
+            with anyio.CancelScope(shield=True):
+                await self._server._release(self.ident)
         self._accept_send.close()
         with contextlib.suppress(*_LINK_ERRORS):
             await self._link.aclose()
@@ -230,13 +282,15 @@ class Sockets:
 class SocketsServer:
     """The listener's side: each dialer's `Announce` starts a carrier, and its lanes find it by name."""
 
-    def __init__(self, connect_back: Callable[[str], anyio.abc.ByteStreamConnectable], settings: Settings) -> None:
+    def __init__(self, backs: Backs, settings: Settings) -> None:
         self.settings = settings
         self.refused = 0
-        """Connections closed for want of room, or because they named no live carrier."""
+        """Connections closed for want of room, because they named no live carrier, or a back `backs` refused."""
         self.carriers: dict[str, Sockets] = {}
         """Every carrier whose link is up, by name."""
-        self._connect_back = connect_back
+        self._backs = backs
+        self._back_of: dict[str, str] = {}
+        """The back each carrier announced, until `backs` released it."""
         self._arrivals_send, self._arrivals_receive = anyio.create_memory_object_stream[Sockets](settings.pending_opens)
 
     @classmethod
@@ -244,11 +298,11 @@ class SocketsServer:
     async def serving(
         cls,
         listener: anyio.abc.Listener[anyio.abc.ByteStream],
-        connect_back: Callable[[str], anyio.abc.ByteStreamConnectable],
+        backs: Backs,
         settings: Settings | None = None,
     ) -> AsyncIterator[SocketsServer]:
-        """Take carriers on *listener*, and reach each dialer through `connect_back(back)`, for the life of the block."""
-        server = cls(connect_back, settings or Settings())
+        """Take carriers on *listener*, and reach each dialer's back socket through *backs*, for the life of the block."""
+        server = cls(backs, settings or Settings())
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(server._listen, listener, tasks)
             try:
@@ -275,14 +329,18 @@ class SocketsServer:
     async def _arrive(self, raw: anyio.abc.ByteStream) -> None:
         stream = BufferedByteStream(raw)
         first = await _read_first(stream, self.settings)
-        if isinstance(first, Announce) and first.carrier not in self.carriers:
-            carrier = Sockets(first.carrier, self._connect_back(first.back), stream, self.settings, self)
-            self.carriers[carrier.ident] = carrier
-            try:
-                self._arrivals_send.send_nowait(carrier)
-            except anyio.WouldBlock, anyio.ClosedResourceError:
-                del self.carriers[carrier.ident]
-            else:
+        if isinstance(first, Announce):
+            peer = self._back_for(first)
+            if peer is not None:
+                carrier = Sockets(first.carrier, peer, stream, self.settings, self)
+                self.carriers[carrier.ident] = carrier
+                self._back_of[carrier.ident] = first.back
+                try:
+                    self._arrivals_send.send_nowait(carrier)
+                except anyio.WouldBlock, anyio.ClosedResourceError:
+                    self.refused += 1
+                    await carrier.close()
+                    return
                 with contextlib.suppress(*_LINK_ERRORS):
                     await stream.send(frame(msgspec.msgpack.encode(Welcome())))
                 await carrier._watch_link()
@@ -294,6 +352,21 @@ class SocketsServer:
         self.refused += 1
         with anyio.CancelScope(shield=True):
             await stream.aclose()
+
+    def _back_for(self, announce: Announce) -> anyio.abc.ByteStreamConnectable | None:
+        # A back another carrier holds would be released, and its file removed, when this one closes.
+        if announce.carrier in self.carriers or announce.back in self._back_of.values():
+            return None
+        try:
+            return self._backs.connectable(announce.back)
+        except ValueError:
+            return None
+
+    async def _release(self, ident: str) -> None:
+        self.carriers.pop(ident, None)
+        back = self._back_of.pop(ident, None)
+        if back is not None:
+            await self._backs.release(back)
 
 
 async def _read_first(stream: BufferedByteStream, settings: Settings) -> Announce | Greeting | None:

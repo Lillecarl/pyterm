@@ -12,7 +12,7 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 
 from pywire.framing import FramingError, frame, read_message
 from pywire.inproc import pipe
-from pywire.sockets import Greeting, Settings, Sockets, SocketsServer
+from pywire.sockets import BackDirectory, Greeting, Settings, Sockets, SocketsServer
 
 
 async def test_messages_come_back_whole_however_the_bytes_split() -> None:
@@ -72,7 +72,7 @@ async def test_a_connection_that_never_names_a_live_carrier_is_closed() -> None:
     with anyio.fail_after(5), tempfile.TemporaryDirectory() as where:
         path = f"{where}/listener"
         async with SocketsServer.serving(
-            await anyio.create_unix_listener(path), anyio.UNIXConnectable, settings
+            await anyio.create_unix_listener(path), BackDirectory(f"{where}/backs"), settings
         ) as server:
             silent = await anyio.connect_unix(path)
             garbage = await anyio.connect_unix(path)
@@ -85,15 +85,24 @@ async def test_a_connection_that_never_names_a_live_carrier_is_closed() -> None:
             assert server.refused == 3
 
 
-async def test_a_dialer_that_goes_takes_its_carrier_with_it() -> None:
-    """The server keeps a carrier while its link is up, and one dialer's loss leaves the others alone."""
+async def _a_back_directory(where: str) -> BackDirectory:
+    backs = BackDirectory(f"{where}/backs")
+    await anyio.Path(backs.path).mkdir()
+    return backs
+
+
+async def test_a_dialer_that_goes_takes_its_carrier_and_its_back_socket_with_it() -> None:
+    """The server keeps a carrier while its link is up, and one dialer's loss leaves the others alone.
+
+    OpenSSH leaves a forward's socket file behind, so the server removes it.
+    """
     with anyio.fail_after(5), tempfile.TemporaryDirectory() as where:
-        path = f"{where}/listener"
-        async with SocketsServer.serving(await anyio.create_unix_listener(path), anyio.UNIXConnectable) as server:
+        path, backs = f"{where}/listener", await _a_back_directory(where)
+        async with SocketsServer.serving(await anyio.create_unix_listener(path), backs) as server:
 
             async def dialing(name: str) -> contextlib.AbstractAsyncContextManager[Sockets]:
-                back = f"{where}/{name}"
-                return Sockets.dialing(await anyio.create_unix_listener(back), anyio.UNIXConnectable(path), back)
+                listener = await anyio.create_unix_listener(f"{backs.path}/{name}")
+                return Sockets.dialing(listener, anyio.UNIXConnectable(path), name)
 
             async with await dialing("staying") as staying:
                 async with await dialing("going") as going:
@@ -103,3 +112,35 @@ async def test_a_dialer_that_goes_takes_its_carrier_with_it() -> None:
                 with pytest.raises(anyio.BrokenResourceError):
                     await gone.accept()
                 assert set(server.carriers) == {staying.ident}
+                assert [entry.name async for entry in anyio.Path(backs.path).iterdir()] == ["staying"]
+
+
+ANNOUNCE_ERRORS = (anyio.EndOfStream, anyio.IncompleteRead, anyio.BrokenResourceError)
+"""What a dialer whose announce the server refused sees: the connection closes with no welcome."""
+
+
+@pytest.mark.parametrize("back", ["", ".", "..", "../listener", "sub/name", "na\0me"])
+async def test_a_back_outside_the_directory_is_refused(back: str) -> None:
+    with anyio.fail_after(5), tempfile.TemporaryDirectory() as where:
+        path, backs = f"{where}/listener", await _a_back_directory(where)
+        async with SocketsServer.serving(await anyio.create_unix_listener(path), backs) as server:
+            listener = await anyio.create_unix_listener(f"{where}/mine")
+            with pytest.raises(ANNOUNCE_ERRORS):
+                async with Sockets.dialing(listener, anyio.UNIXConnectable(path), back):
+                    pass
+            assert server.refused == 1
+
+
+async def test_a_back_another_carrier_holds_is_refused() -> None:
+    """Else the second carrier's close would remove the first one's socket file."""
+    with anyio.fail_after(5), tempfile.TemporaryDirectory() as where:
+        path, backs = f"{where}/listener", await _a_back_directory(where)
+        async with SocketsServer.serving(await anyio.create_unix_listener(path), backs) as server:
+            first = await anyio.create_unix_listener(f"{backs.path}/taken")
+            async with Sockets.dialing(first, anyio.UNIXConnectable(path), "taken"):
+                second = await anyio.create_unix_listener(f"{where}/elsewhere")
+                with pytest.raises(ANNOUNCE_ERRORS):
+                    async with Sockets.dialing(second, anyio.UNIXConnectable(path), "taken"):
+                        pass
+                assert server.refused == 1
+                assert await anyio.Path(backs.path, "taken").exists()

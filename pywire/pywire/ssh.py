@@ -13,6 +13,7 @@ itself. `Sockets` does the rest; this module adapts asyncssh's streams.
 from __future__ import annotations
 
 import contextlib
+import secrets
 import shlex
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -148,7 +149,8 @@ class UnixListenerOverSSH(anyio.abc.Listener[anyio.abc.ByteStream]):
     """A Unix socket the far side listens on, whose connections come back as SSH channels.
 
     OpenSSH leaves the socket file behind (`StreamLocalBindUnlink no`), so a
-    path serves one listener: name a fresh one each time.
+    path serves one listener: name a fresh one each time. The far side's
+    `sockets.BackDirectory` removes the file when its carrier closes.
     """
 
     def __init__(
@@ -211,6 +213,8 @@ class FarSide:
     """A `SocketsServer`'s socket, for a dialer whose forwards get through."""
     mux: str
     """A `MuxArrivals` socket, for a dialer that comes through the relay."""
+    backs: str
+    """The `sockets.BackDirectory` of the `SocketsServer`: each forward's socket goes in it."""
     python: str = "python3"
     """The far side's Python with pywire, which runs the relay."""
 
@@ -219,7 +223,6 @@ class FarSide:
 async def dialing(
     connection: asyncssh.SSHClientConnection,
     far: FarSide,
-    back: str,
     settings: sockets.Settings | None = None,
 ) -> AsyncIterator[Carrier]:
     """A carrier over *connection*: a lane per SSH channel if the server forwards, else the mux over the relay.
@@ -228,11 +231,12 @@ async def dialing(
     through and then failed, such as a slow greeting, is an error of its own.
     The refusal rides along as a note on whatever the relay raises.
     """
+    back = secrets.token_hex(16)
     async with contextlib.AsyncExitStack() as stack:
         try:
             carrier: Carrier = await stack.enter_async_context(
                 sockets.Sockets.dialing(
-                    await UnixListenerOverSSH.create(connection, back),
+                    await UnixListenerOverSSH.create(connection, f"{far.backs}/{back}"),
                     UnixPathOverSSH(connection, far.sockets),
                     back,
                     settings,

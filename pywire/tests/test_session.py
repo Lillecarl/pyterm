@@ -21,7 +21,7 @@ from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, MuxArrivals, Side
 from pywire.session import Channel, Redial, Session, SessionLost, SessionServer, Settings, affinity
 from pywire.signal import Signal
-from pywire.sockets import Sockets, SocketsServer
+from pywire.sockets import BackDirectory, Sockets, SocketsServer
 from pywire.tunnel import TunnelServer
 from pywire.websocket import WebSocketServer
 
@@ -481,14 +481,15 @@ async def test_a_listener_that_forgot_the_session_ends_it() -> None:
 async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
     """A server that takes carriers from a listener carries a session across a lost one, and ends with the listener."""
     with anyio.fail_after(10), tempfile.TemporaryDirectory() as where:
-        path, names = f"{where}/listener", itertools.count()
+        path, backs, names = f"{where}/listener", f"{where}/backs", itertools.count()
+        await anyio.Path(backs).mkdir()
         severs: list[Sever] = []
 
         @asynccontextmanager
         async def arrivals() -> AsyncIterator[Arrivals]:
             listener = await anyio.create_unix_listener(path)
             if kind == "sockets":
-                async with SocketsServer.serving(listener, anyio.UNIXConnectable) as sockets:
+                async with SocketsServer.serving(listener, BackDirectory(backs)) as sockets:
                     yield sockets
             elif kind == "tunnel":
                 async with TunnelServer.serving(listener) as tunnels:
@@ -503,9 +504,9 @@ async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
         @asynccontextmanager
         async def redial(session: str) -> AsyncIterator[Carrier]:
             if kind == "sockets":
-                back = f"{where}/back-{next(names)}"
+                back = f"back-{next(names)}"
                 async with Sockets.dialing(
-                    await anyio.create_unix_listener(back), anyio.UNIXConnectable(path), back
+                    await anyio.create_unix_listener(f"{backs}/{back}"), anyio.UNIXConnectable(path), back
                 ) as carrier:
                     severs.append(carrier.close)
                     yield carrier

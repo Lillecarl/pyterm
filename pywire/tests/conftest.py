@@ -25,7 +25,7 @@ from pywire import calls, edge, quic, ssh, tunnel, websocket, webtransport
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Headers, Mux, Settings, Side
-from pywire.sockets import Sockets, SocketsServer
+from pywire.sockets import BackDirectory, Sockets, SocketsServer
 from pywire.ssh import FarSide
 
 
@@ -153,17 +153,18 @@ async def _serving_arrivals(server: SocketsServer, serve: Serve) -> AsyncIterato
 async def _a_sockets_network(serve: Serve) -> AsyncIterator[Dial]:
     """Unix sockets on one host: each dial announces a carrier with a back socket of its own."""
     with tempfile.TemporaryDirectory() as where:
-        far, names = f"{where}/listener", itertools.count()
+        far, backs, names = f"{where}/listener", f"{where}/backs", itertools.count()
+        await anyio.Path(backs).mkdir()
         async with (
-            SocketsServer.serving(await anyio.create_unix_listener(far), anyio.UNIXConnectable) as server,
+            SocketsServer.serving(await anyio.create_unix_listener(far), BackDirectory(backs)) as server,
             _serving_arrivals(server, serve),
         ):
 
             @asynccontextmanager
             async def dial() -> AsyncIterator[Dialed]:
-                back = f"{where}/back-{next(names)}"
+                back = f"back-{next(names)}"
                 async with Sockets.dialing(
-                    await anyio.create_unix_listener(back), anyio.UNIXConnectable(far), back
+                    await anyio.create_unix_listener(f"{backs}/{back}"), anyio.UNIXConnectable(far), back
                 ) as carrier:
                     yield Dialed(carrier, carrier.close)
 
@@ -194,10 +195,11 @@ def _an_ssh_network(server: Callable[[], AbstractAsyncContextManager[Connect]]) 
     async def make(serve: Serve) -> AsyncIterator[Dial]:
         async with server() as connect:
             with tempfile.TemporaryDirectory() as where:
-                far, names = FarSide(f"{where}/sockets", f"{where}/mux", sys.executable), itertools.count()
+                far = FarSide(f"{where}/sockets", f"{where}/mux", f"{where}/backs", sys.executable)
+                await anyio.Path(far.backs).mkdir()
                 async with (
                     SocketsServer.serving(
-                        await anyio.create_unix_listener(far.sockets), anyio.UNIXConnectable
+                        await anyio.create_unix_listener(far.sockets), BackDirectory(far.backs)
                     ) as sockets,
                     _serving_arrivals(sockets, serve),
                     await anyio.create_unix_listener(far.mux) as unix,
@@ -209,7 +211,7 @@ def _an_ssh_network(server: Callable[[], AbstractAsyncContextManager[Connect]]) 
                     async def dial() -> AsyncIterator[Dialed]:
                         async with (
                             connect() as connection,
-                            ssh.dialing(connection, far, f"{where}/back-{next(names)}") as carrier,
+                            ssh.dialing(connection, far) as carrier,
                         ):
 
                             async def sever() -> None:
