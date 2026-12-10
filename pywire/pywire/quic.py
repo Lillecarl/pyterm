@@ -51,7 +51,7 @@ from aioquic.quic.packet import (
 from aioquic.quic.retry import QuicRetryTokenHandler
 
 from pywire.carrier import Lane
-from pywire.mux import LINK_ERRORS
+from pywire.mux import LINK_ERRORS, Headers
 from pywire.signal import Signal
 
 Send = Callable[[bytes, NetworkAddress], Awaitable[None]]
@@ -304,8 +304,8 @@ class Connection:
             self._quic.close(error_code=ErrorCode.H3_NO_ERROR, reason_phrase="the carrier did not open in time")
             self._fail(anyio.BrokenResourceError("the carrier did not open in time"))
 
-    async def _start(self, authority: str) -> None:
-        """Open the carrier on a dialer's connection, whose handshake has begun."""
+    async def _start(self, authority: str, headers: Headers) -> None:
+        """Open the carrier on a dialer's connection, whose handshake has begun. Its requests carry *headers*."""
         raise NotImplementedError
 
     def _http_event(self, event: H3Event) -> None:
@@ -536,11 +536,13 @@ async def dialing[C: Connection](
     configuration: QuicConfiguration,
     settings: Settings | None = None,
     authority: str | None = None,
+    headers: Headers = (),
 ) -> AsyncIterator[C]:
     """A carrier of *kind* to *host*, for the life of the block.
 
     *configuration* holds the TLS side: `server_name`, and `cadata` or
     `verify_mode`. *authority* is the HTTP authority, *host* by default.
+    Every request the carrier sends carries *headers*.
     """
     settings = settings or kind.SETTINGS()
     quic = QuicConnection(configuration=kind.configured(configuration, settings, is_client=True))
@@ -557,7 +559,7 @@ async def dialing[C: Connection](
         tasks.start_soon(_read, socket, addr, connection)
         try:
             with anyio.fail_after(settings.handshake_timeout):
-                await connection._start(authority or host)
+                await connection._start(authority or host, headers)
         except (anyio.BrokenResourceError, TimeoutError) as exc:
             # Raised outside the task group, which would wrap it in a group of its own.
             refused = exc

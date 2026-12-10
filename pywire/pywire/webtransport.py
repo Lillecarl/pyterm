@@ -28,6 +28,7 @@ from aioquic.quic.events import QuicEvent, StreamDataReceived
 
 from pywire import quic
 from pywire.framing import PREFIX, UNCOMPRESSED, frame
+from pywire.mux import Headers
 from pywire.quic import QuicLane
 
 PATH: Final = b"/pywire.Mux/Transport"
@@ -116,7 +117,7 @@ class Transport(quic.Connection):
 
     # The session.
 
-    async def _start(self, authority: str) -> None:
+    async def _start(self, authority: str, headers: Headers) -> None:
         self._session = self._quic.get_next_available_stream_id()
         self._h3.send_headers(
             self._session,
@@ -126,6 +127,7 @@ class Transport(quic.Connection):
                 (b":scheme", b"https"),
                 (b":authority", authority.encode()),
                 (b":path", PATH),
+                *headers,
             ],
         )
         self._wake()
@@ -308,9 +310,10 @@ def dialing(
     configuration: QuicConfiguration,
     settings: Settings | None = None,
     authority: str | None = None,
+    headers: Headers = (),
 ) -> AbstractAsyncContextManager[Transport]:
     """A WebTransport session to *host*, for the life of the block. See `quic.dialing`."""
-    return quic.dialing(Transport, host, port, configuration, settings, authority)
+    return quic.dialing(Transport, host, port, configuration, settings, authority, headers)
 
 
 class TransportServer(quic.Server[Transport]):

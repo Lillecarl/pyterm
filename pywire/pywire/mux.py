@@ -37,7 +37,7 @@ import enum
 import os
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Final
@@ -69,12 +69,19 @@ OPENED: Final = [(b":status", b"200"), CONTENT_TYPE]
 FINISHED: Final = [(b"grpc-status", b"0")]
 SPARE_PATH: Final = b"/pywire.Mux/Spare"
 LABEL_HEADER: Final = b"pywire-label"
+SESSION_HEADER: Final = b"pywire-session"
+"""Names the session a carrier serves, so a balancer can send all its carriers to one backend."""
+
+Headers = Sequence[tuple[bytes, bytes]]
+"""Headers a dialer adds to every request it sends."""
 SPARE_MIN_LIFE: Final = 1.0
 """Seconds a spare lives before a reset of it is replaced. A peer that resets one sooner refuses spares."""
 
 
-def request(path: bytes, scheme: bytes = b"http", authority: bytes = b"pywire") -> list[tuple[bytes, bytes]]:
-    """The headers of a gRPC call to *path*."""
+def request(
+    path: bytes, scheme: bytes = b"http", authority: bytes = b"pywire", extra: Headers = ()
+) -> list[tuple[bytes, bytes]]:
+    """The headers of a gRPC call to *path*, with *extra* after them."""
     return [
         (b":method", b"POST"),
         (b":scheme", scheme),
@@ -82,6 +89,7 @@ def request(path: bytes, scheme: bytes = b"http", authority: bytes = b"pywire") 
         (b":path", path),
         (b"te", b"trailers"),
         CONTENT_TYPE,
+        *extra,
     ]
 
 
@@ -230,8 +238,9 @@ class MuxStream(Lane):
 class Mux:
     """Streams over one link. Make one with `Mux.over`."""
 
-    def __init__(self, link: anyio.abc.ByteStream, side: Side, settings: Settings) -> None:
+    def __init__(self, link: anyio.abc.ByteStream, side: Side, settings: Settings, headers: Headers = ()) -> None:
         self.settings = settings
+        self._extra = tuple(headers)
         self.refused = 0
         """Lanes the peer opened that this side reset, for want of room."""
         self._link = link
@@ -262,9 +271,14 @@ class Mux:
 
     @classmethod
     @asynccontextmanager
-    async def over(cls, link: anyio.abc.ByteStream, side: Side, settings: Settings | None = None) -> AsyncIterator[Mux]:
-        """Run a mux on *link* for the life of the block, then flush it and close the link."""
-        mux = cls(link, side, settings or Settings())
+    async def over(
+        cls, link: anyio.abc.ByteStream, side: Side, settings: Settings | None = None, headers: Headers = ()
+    ) -> AsyncIterator[Mux]:
+        """Run a mux on *link* for the life of the block, then flush it and close the link.
+
+        Every call the dialer opens carries *headers*.
+        """
+        mux = cls(link, side, settings or Settings(), headers)
         mux._h2.initiate_connection()
         # No MAX_FRAME_SIZE above HTTP/2's 16 KiB: h2 4.4.1 applies a raised limit only from
         # its next `receive_data`, so a larger frame read with the peer's ACK fails the link.
@@ -322,7 +336,7 @@ class Mux:
                 break
             await self._room.wait()
         ident = self._h2.get_next_available_stream_id()
-        self._h2.send_headers(ident, request(b"/" + encode_label(label)))
+        self._h2.send_headers(ident, request(b"/" + encode_label(label), extra=self._extra))
         stream = self._streams[ident] = MuxStream(self, ident, label)
         self._wake()
         return stream
@@ -351,7 +365,7 @@ class Mux:
             and self._h2.open_outbound_streams + 1 < self._h2.remote_settings.max_concurrent_streams
         ):
             ident = self._h2.get_next_available_stream_id()
-            self._h2.send_headers(ident, request(SPARE_PATH))
+            self._h2.send_headers(ident, request(SPARE_PATH, extra=self._extra))
             self._parked[ident] = time.monotonic()
             self._wake()
 

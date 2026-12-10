@@ -30,7 +30,17 @@ from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import HandshakeCompleted, QuicEvent
 
 from pywire import mux, quic, tunnel
-from pywire.mux import FINISHED, LABEL_HEADER, OPENED, SPARE_MIN_LIFE, SPARE_PATH, decode_label, encode_label, request
+from pywire.mux import (
+    FINISHED,
+    LABEL_HEADER,
+    OPENED,
+    SPARE_MIN_LIFE,
+    SPARE_PATH,
+    Headers,
+    decode_label,
+    encode_label,
+    request,
+)
 from pywire.quic import QuicLane
 from pywire.signal import Signal
 
@@ -55,6 +65,7 @@ class Calls(quic.Connection):
     ) -> None:
         super().__init__(quic_connection, send, settings, server)
         self._authority = b"pywire"
+        self._extra: Headers = ()
         self._parked: dict[int, float] = {}
         """The dialer's spare calls that the listener has not answered, with when each was opened."""
         self._parking = self._client
@@ -69,7 +80,7 @@ class Calls(quic.Connection):
         if not self._client:
             return await self._claim(label)
         ident = self._quic.get_next_available_stream_id()
-        self._h3.send_headers(ident, request(b"/" + encode_label(label), b"https", self._authority))
+        self._h3.send_headers(ident, request(b"/" + encode_label(label), b"https", self._authority, self._extra))
         lane = self._lanes[ident] = QuicLane(self, ident, label)
         self._wake()
         return lane
@@ -92,7 +103,7 @@ class Calls(quic.Connection):
     def _park(self) -> None:
         while self._parking and self._failure is None and len(self._parked) < self.settings.spares:
             ident = self._quic.get_next_available_stream_id()
-            self._h3.send_headers(ident, request(SPARE_PATH, b"https", self._authority))
+            self._h3.send_headers(ident, request(SPARE_PATH, b"https", self._authority, self._extra))
             self._parked[ident] = time.monotonic()
             self._wake()
 
@@ -115,8 +126,9 @@ class Calls(quic.Connection):
 
     # The connection.
 
-    async def _start(self, authority: str) -> None:
+    async def _start(self, authority: str, headers: Headers) -> None:
         self._authority = authority.encode()
+        self._extra = tuple(headers)
         self._park()
         await self._opened.wait()
         self._check()
@@ -239,9 +251,10 @@ def dialing(
     configuration: QuicConfiguration,
     settings: Settings | None = None,
     authority: str | None = None,
+    headers: Headers = (),
 ) -> AbstractAsyncContextManager[Calls]:
     """Lanes as gRPC calls to *host*, for the life of the block. See `quic.dialing`."""
-    return quic.dialing(Calls, host, port, configuration, settings, authority)
+    return quic.dialing(Calls, host, port, configuration, settings, authority, headers)
 
 
 @asynccontextmanager
@@ -251,6 +264,7 @@ async def tunneling(
     configuration: QuicConfiguration,
     settings: mux.Settings | None = None,
     authority: str | None = None,
+    headers: Headers = (),
 ) -> AsyncIterator[mux.Mux]:
     """A carrier in one tunnel call over HTTP/3 to *host*, for the life of the block: the way through a balancer.
 
@@ -258,7 +272,7 @@ async def tunneling(
     """
     outer = Settings(spares=0)
     async with (
-        dialing(host, port, configuration, outer, authority) as calls,
+        dialing(host, port, configuration, outer, authority, headers) as calls,
         tunnel.inside(await calls.open(tunnel.TUNNEL), settings) as inner,
     ):
         yield inner

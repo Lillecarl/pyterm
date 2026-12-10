@@ -19,6 +19,7 @@ from conftest import a_webtransport_server, quic_client
 
 from pywire import quic, webtransport
 from pywire.framing import frame
+from pywire.mux import Headers
 from pywire.quic import QuicLane
 from pywire.webtransport import Greeting, Settings, Transport
 
@@ -49,7 +50,7 @@ def a_raw_stream(transport: Transport, first: bytes, *, unidirectional: bool = F
 class Silent(Transport):
     """A dialer that completes QUIC's handshake and never asks for a session."""
 
-    async def _start(self, authority: str) -> None:
+    async def _start(self, authority: str, headers: Headers) -> None:
         await self._opened.wait()
         self._check()
 

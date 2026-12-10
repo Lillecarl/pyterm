@@ -24,7 +24,7 @@ from ssh_servers import SSHD, Connect, an_asyncssh_server, an_openssh_server
 from pywire import calls, edge, quic, ssh, tunnel, websocket, webtransport
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
-from pywire.mux import Mux, Settings, Side
+from pywire.mux import Headers, Mux, Settings, Side
 from pywire.sockets import Sockets, SocketsServer
 from pywire.ssh import FarSide
 
@@ -244,12 +244,20 @@ http {{
     grpc_send_timeout {timeout};
     proxy_read_timeout {timeout};
     proxy_send_timeout {timeout};
+    upstream grpc_backends {{
+        hash $http_pywire_session consistent;
+        {grpc_servers}
+    }}
+    upstream ws_backends {{
+        hash $http_pywire_session consistent;
+        {ws_servers}
+    }}
     server {{
         listen unix:{where}/front;
         http2 on;
-        location / {{ grpc_pass grpc://unix:{where}/back; }}
+        location / {{ grpc_pass grpc://grpc_backends; }}
         location = {websocket} {{
-            proxy_pass http://unix:{where}/ws;
+            proxy_pass http://ws_backends;
             proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection upgrade;
@@ -264,7 +272,7 @@ NGINX_QUIC = """
         listen 127.0.0.1:{port} quic;
         ssl_certificate {where}/certificate.pem;
         ssl_certificate_key {where}/key.pem;
-        location / {{ grpc_pass grpc://unix:{where}/back; }}
+        location / {{ grpc_pass grpc://grpc_backends; }}
     }}
 """
 
@@ -275,10 +283,14 @@ def needs_nginx() -> None:
 
 
 @asynccontextmanager
-async def an_nginx(where: str, timeout: str = "1h", quic_port: int | None = None) -> AsyncIterator[str]:
+async def an_nginx(
+    where: str, timeout: str = "1h", quic_port: int | None = None, backends: int = 1
+) -> AsyncIterator[str]:
     """nginx from `where/front`, configured as a deployment has to be: gRPC to `where/back`, WebSockets to `where/ws`.
 
-    *timeout* is how long a call or a WebSocket may stay quiet, each way. With
+    With *backends* over one, each kind has that many, at `behind`'s paths, and
+    nginx hashes `pywire-session` to pick one, as a deployment with more than one
+    backend has to. *timeout* is how long a call or a WebSocket may stay quiet, each way. With
     *quic_port*, nginx also takes HTTP/3 on that UDP port of 127.0.0.1, with
     `a_certificate`, and passes its gRPC calls to `where/back` too.
     """
@@ -293,7 +305,14 @@ async def an_nginx(where: str, timeout: str = "1h", quic_port: int | None = None
             )
         )
         quic = NGINX_QUIC.format(where=where, port=quic_port)
-    conf = NGINX_CONF.format(where=where, timeout=timeout, websocket=websocket.PATH, quic=quic)
+    conf = NGINX_CONF.format(
+        where=where,
+        timeout=timeout,
+        websocket=websocket.PATH,
+        quic=quic,
+        grpc_servers=" ".join(f"server unix:{behind(where, 'tunnel', n)};" for n in range(backends)),
+        ws_servers=" ".join(f"server unix:{behind(where, 'websocket', n)};" for n in range(backends)),
+    )
     await anyio.Path(f"{where}/nginx.conf").write_text(conf)
     command = [NGINX, "-e", "stderr", "-p", where, "-c", f"{where}/nginx.conf"]
     async with await anyio.open_process(command, stdout=None, stderr=None) as nginx:
@@ -321,19 +340,26 @@ BACK: dict[MessageKind, str] = {"tunnel": "back", "websocket": "ws"}
 """The socket behind nginx's location for each kind, under `an_nginx`'s *where*."""
 
 
-def _dialing(kind: MessageKind, link: anyio.abc.ByteStream) -> AbstractAsyncContextManager[Mux]:
+def behind(where: str, kind: MessageKind, backend: int = 0) -> str:
+    """The socket of *kind*'s backend number *backend* behind `an_nginx`."""
+    return f"{where}/{BACK[kind]}" + (f"-{backend}" if backend else "")
+
+
+def message_dialing(
+    kind: MessageKind, link: anyio.abc.ByteStream, headers: Headers = ()
+) -> AbstractAsyncContextManager[Mux]:
     match kind:
         case "tunnel":
-            return tunnel.dialing(link)
+            return tunnel.dialing(link, headers=headers)
         case "websocket":
-            return websocket.dialing(link, "localhost")
+            return websocket.dialing(link, "localhost", headers=headers)
 
 
 def _a_dial(kind: MessageKind, path: str) -> Dial:
     @asynccontextmanager
     async def dial() -> AsyncIterator[Dialed]:
         link = await anyio.connect_unix(path)
-        async with _dialing(kind, link) as mux:
+        async with message_dialing(kind, link) as mux:
             yield Dialed(mux, link.aclose)
 
     return dial

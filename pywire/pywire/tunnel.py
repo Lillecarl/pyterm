@@ -26,7 +26,7 @@ import anyio.lowlevel
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from pywire.framing import FramingError, frame, read_message
-from pywire.mux import LINK_ERRORS, Mux, Settings, Side
+from pywire.mux import LINK_ERRORS, Headers, Mux, Settings, Side
 
 TUNNEL: Final = "pywire.Mux/Tunnel"
 """The label, and so the gRPC method, of a tunnel call."""
@@ -68,9 +68,14 @@ class Messages(anyio.abc.ByteStream):
 
 
 @asynccontextmanager
-async def dialing(link: anyio.abc.ByteStream, settings: Settings | None = None) -> AsyncIterator[Mux]:
-    """A carrier in one tunnel call over *link*, for the life of the block."""
-    async with Mux.over(link, Side.DIALER, OUTER) as outer, inside(await outer.open(TUNNEL), settings) as inner:
+async def dialing(
+    link: anyio.abc.ByteStream, settings: Settings | None = None, headers: Headers = ()
+) -> AsyncIterator[Mux]:
+    """A carrier in one tunnel call over *link*, for the life of the block. The call carries *headers*."""
+    async with (
+        Mux.over(link, Side.DIALER, OUTER, headers) as outer,
+        inside(await outer.open(TUNNEL), settings) as inner,
+    ):
         yield inner
 
 

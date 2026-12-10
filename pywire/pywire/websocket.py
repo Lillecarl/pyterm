@@ -35,7 +35,7 @@ from wsproto.events import (
 )
 from wsproto.utilities import LocalProtocolError, RemoteProtocolError
 
-from pywire.mux import LINK_ERRORS, Mux, Settings, Side
+from pywire.mux import LINK_ERRORS, Headers, Mux, Settings, Side
 from pywire.tunnel import Messages, MessageServer
 
 PATH: Final = "/pywire.Mux/Socket"
@@ -159,9 +159,9 @@ async def _closed_unless(handshake: Awaitable[WebSocket], link: anyio.abc.ByteSt
         raise
 
 
-async def connecting(link: anyio.abc.ByteStream, host: str) -> WebSocket:
-    """Open a WebSocket to `PATH` on *link*. *host* goes in the request's Host header."""
-    return await _closed_unless(_client_handshake(link, host), link)
+async def connecting(link: anyio.abc.ByteStream, host: str, headers: Headers = ()) -> WebSocket:
+    """Open a WebSocket to `PATH` on *link*. *host* goes in the request's Host header, and *headers* after it."""
+    return await _closed_unless(_client_handshake(link, host, headers), link)
 
 
 async def accepting(link: anyio.abc.ByteStream) -> WebSocket:
@@ -169,9 +169,10 @@ async def accepting(link: anyio.abc.ByteStream) -> WebSocket:
     return await _closed_unless(_server_handshake(link), link)
 
 
-async def _client_handshake(link: anyio.abc.ByteStream, host: str) -> WebSocket:
+async def _client_handshake(link: anyio.abc.ByteStream, host: str, headers: Headers) -> WebSocket:
     ws = WSConnection(ConnectionType.CLIENT)
-    await link.send(ws.send(Request(host=host, target=PATH, subprotocols=[SUBPROTOCOL])))
+    request = Request(host=host, target=PATH, subprotocols=[SUBPROTOCOL], extra_headers=list(headers))
+    await link.send(ws.send(request))
     try:
         while True:
             events = await _handshake_step(link, ws)
@@ -210,9 +211,11 @@ async def _server_handshake(link: anyio.abc.ByteStream) -> WebSocket:
 
 
 @asynccontextmanager
-async def dialing(link: anyio.abc.ByteStream, host: str, settings: Settings | None = None) -> AsyncIterator[Mux]:
-    """A carrier in one WebSocket over *link*, for the life of the block."""
-    async with Mux.over(Messages(await connecting(link, host)), Side.DIALER, settings) as mux:
+async def dialing(
+    link: anyio.abc.ByteStream, host: str, settings: Settings | None = None, headers: Headers = ()
+) -> AsyncIterator[Mux]:
+    """A carrier in one WebSocket over *link*, for the life of the block. Its upgrade request carries *headers*."""
+    async with Mux.over(Messages(await connecting(link, host, headers)), Side.DIALER, settings) as mux:
         yield mux
 
 

@@ -34,10 +34,24 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 
 from pywire.carrier import Arrivals, Carrier, Lane
 from pywire.framing import FramingError, frame, read_message
+from pywire.mux import SESSION_HEADER, Headers
 from pywire.signal import Signal
 
 CONTROL = "~control"
 """The label of a carrier's control lane."""
+
+Redial = Callable[[str], AbstractAsyncContextManager[Carrier]]
+"""Opens one carrier for the session named by its argument. See `affinity`."""
+
+
+def affinity(session: str) -> Headers:
+    """Headers that name *session*: give them to a carrier that crosses a balancer.
+
+    A balancer that hashes on `SESSION_HEADER` sends every carrier of a session
+    to the one backend that holds it. Without that, a redial may reach a backend
+    that does not know the session, and the session is lost.
+    """
+    return [(SESSION_HEADER, session.encode())]
 
 
 class Hello(msgspec.Struct, frozen=True, tag="hello"):
@@ -326,10 +340,10 @@ class Session:
     @asynccontextmanager
     async def dialing(
         cls,
-        redial: Callable[[], AbstractAsyncContextManager[Carrier]],
+        redial: Redial,
         settings: Settings | None = None,
     ) -> AsyncIterator[Session]:
-        """A session over whatever *redial* gives, again after each loss, for the life of the block."""
+        """A session over whatever *redial* gives for its id, again after each loss, for the life of the block."""
         session = cls(secrets.token_hex(16), dialer=True, settings=settings or Settings())
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(session._dial, redial)
@@ -442,12 +456,12 @@ class Session:
         settings = self.settings
         return max(settings.heartbeat_timeout, peer_heartbeat * settings.heartbeat_timeout / settings.heartbeat)
 
-    async def _dial(self, redial: Callable[[], AbstractAsyncContextManager[Carrier]]) -> None:
+    async def _dial(self, redial: Redial) -> None:
         delay = self.settings.redial_delay
         alone_since = anyio.current_time()
         while self._failure is None and not self._closing:
             try:
-                async with redial() as carrier:
+                async with redial(self.ident) as carrier:
                     control = await carrier.open(CONTROL)
                     reader = BufferedByteReceiveStream(control)
                     with anyio.fail_after(self.settings.hello_timeout):

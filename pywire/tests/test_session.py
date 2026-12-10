@@ -2,23 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import random
 import tempfile
-from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import get_args
 
 import anyio
 import pytest
-from conftest import CARRIERS, MessageKind, Network, Sever, a_message_network
+from conftest import CARRIERS, SERVER, MessageKind, Network, Sever, a_message_network, an_nginx, behind, message_dialing
 
 from pywire import tunnel, websocket
 from pywire.carrier import Arrivals, Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, MuxArrivals, Side
-from pywire.session import Channel, Session, SessionLost, SessionServer, Settings
+from pywire.session import Channel, Redial, Session, SessionLost, SessionServer, Settings, affinity
 from pywire.signal import Signal
 from pywire.sockets import Sockets, SocketsServer
 from pywire.tunnel import TunnelServer
@@ -50,7 +51,7 @@ async def a_session_over(carrier: str | Network, settings: Settings | None = Non
     async with SessionServer.running(settings) as server, network(serve) as dial:
 
         @asynccontextmanager
-        async def redial() -> AsyncIterator[Carrier]:
+        async def redial(_session: str) -> AsyncIterator[Carrier]:
             async with dial() as dialed:
                 severs["dialer"].append(dialed.sever)
                 yield dialed.carrier
@@ -256,9 +257,7 @@ async def a_session_over_faults(
         tasks.cancel_scope.cancel()
 
 
-def inproc_redial(
-    server: SessionServer, tasks: anyio.abc.TaskGroup, links: list[Faults]
-) -> Callable[[], AbstractAsyncContextManager[Carrier]]:
+def inproc_redial(server: SessionServer, tasks: anyio.abc.TaskGroup, links: list[Faults]) -> Redial:
     """Each dial is a fresh inproc link to *server*; its faults go on *links*."""
 
     async def serve(far: anyio.abc.ByteStream) -> None:
@@ -266,7 +265,7 @@ def inproc_redial(
             await server.serve(mux)
 
     @asynccontextmanager
-    async def redial() -> AsyncIterator[Carrier]:
+    async def redial(_session: str) -> AsyncIterator[Carrier]:
         near, far, faults = pipe()
         links.append(faults)
         tasks.start_soon(serve, far)
@@ -502,7 +501,7 @@ async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
                     yield MuxArrivals(listener)
 
         @asynccontextmanager
-        async def redial() -> AsyncIterator[Carrier]:
+        async def redial(session: str) -> AsyncIterator[Carrier]:
             if kind == "sockets":
                 back = f"{where}/back-{next(names)}"
                 async with Sockets.dialing(
@@ -512,12 +511,12 @@ async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
                     yield carrier
             elif kind == "tunnel":
                 link = await anyio.connect_unix(path)
-                async with tunnel.dialing(link) as mux:
+                async with tunnel.dialing(link, headers=affinity(session)) as mux:
                     severs.append(link.aclose)
                     yield mux
             elif kind == "websocket":
                 link = await anyio.connect_unix(path)
-                async with websocket.dialing(link, "localhost") as mux:
+                async with websocket.dialing(link, "localhost", headers=affinity(session)) as mux:
                     severs.append(link.aclose)
                     yield mux
             else:
@@ -537,3 +536,62 @@ async def test_serve_all_serves_each_carrier_that_arrives(kind: str) -> None:
                     await near.send(b"after")
                     assert await far.receive() == b"after"
                     assert dialer.carriers == 2
+
+
+async def _echo(session: Session) -> None:
+    with contextlib.suppress(SessionLost, anyio.EndOfStream):
+        channel = await session.accept()
+        while True:
+            await channel.send(await channel.receive())
+
+
+async def _an_echo_backend(kind: MessageKind, listener: anyio.abc.SocketListener, held: set[str]) -> None:
+    """Echo every channel of every session that reaches *listener*, and note each session in *held*."""
+    async with (
+        SessionServer.running() as sessions,
+        SERVER[kind].serving(listener) as arrivals,
+        anyio.create_task_group() as tasks,
+    ):
+        tasks.start_soon(sessions.serve_all, arrivals)
+        while True:
+            session = await sessions.accept()
+            held.add(session.ident)
+            tasks.start_soon(_echo, session)
+
+
+@pytest.mark.parametrize("kind", get_args(MessageKind))
+async def test_a_balancer_that_hashes_the_session_header_resumes_each_session_on_its_backend(
+    kind: MessageKind,
+) -> None:
+    """nginx hashes `pywire-session` over two backends: a redial reaches the backend that holds the session.
+
+    New sessions come until each backend holds one. Without the header, nginx
+    picks round robin, and a redial reaches the backend that forgot the session.
+    """
+    with anyio.fail_after(20), tempfile.TemporaryDirectory() as where:
+        held: list[set[str]] = [set(), set()]
+        links: list[anyio.abc.ByteStream] = []
+
+        @asynccontextmanager
+        async def redial(session: str) -> AsyncIterator[Carrier]:
+            link = await anyio.connect_unix(front)
+            links.append(link)
+            async with message_dialing(kind, link, affinity(session)) as mux:
+                yield mux
+
+        listeners = [await anyio.create_unix_listener(behind(where, kind, n)) for n in range(2)]
+        async with an_nginx(where, backends=2) as front, anyio.create_task_group() as tasks:
+            for listener, sessions in zip(listeners, held, strict=True):
+                tasks.start_soon(_an_echo_backend, kind, listener, sessions)
+            while not all(held):
+                async with Session.dialing(redial) as dialer:
+                    channel = await dialer.open("echo")
+                    await channel.send(b"before")
+                    assert await channel.receive() == b"before"
+                    await links[-1].aclose()
+                    await channel.send(b"after")
+                    assert await channel.receive() == b"after"
+                    assert dialer.carriers == 2
+            tasks.cancel_scope.cancel()
+        assert all(held), held
+        assert not held[0] & held[1]
