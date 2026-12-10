@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import collections
 import contextlib
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import Final
+from typing import Any, Final
 
 import anyio
 import anyio.abc
@@ -35,7 +35,7 @@ from wsproto.events import (
 )
 from wsproto.utilities import LocalProtocolError, RemoteProtocolError
 
-from pywire.mux import LINK_ERRORS, Headers, Mux, Settings, Side
+from pywire.mux import LINK_ERRORS, Headers, Mux, RequestAttribute, Settings, Side
 from pywire.tunnel import Messages, MessageServer
 
 PATH: Final = "/pywire.Mux/Socket"
@@ -56,8 +56,12 @@ class WebSocket(anyio.abc.ByteStream):
     A message's edges are not kept: what is inside keeps its own.
     """
 
-    def __init__(self, link: anyio.abc.ByteStream, ws: WSConnection, events: collections.deque[Event]) -> None:
+    def __init__(
+        self, link: anyio.abc.ByteStream, ws: WSConnection, events: collections.deque[Event], requested: Headers
+    ) -> None:
         self._link = link
+        self.requested = tuple(requested)
+        """The upgrade request's headers, as `RequestAttribute.headers` gives them. A client knows only its extras."""
         self._ws = ws
         self._events = events
         self._pending = b""
@@ -65,6 +69,10 @@ class WebSocket(anyio.abc.ByteStream):
         self._sending = anyio.Lock()
         self._pongs = bytearray()
         """Pongs a receive queued while a send held the link. That send writes them after its own."""
+
+    @property
+    def extra_attributes(self) -> Mapping[Any, Callable[[], Any]]:  # Any: anyio's own signature
+        return {**self._link.extra_attributes, RequestAttribute.headers: lambda: self.requested}
 
     async def _send(self, event: Event) -> None:
         async with self._sending:
@@ -180,7 +188,7 @@ async def _client_handshake(link: anyio.abc.ByteStream, host: str, headers: Head
                 match events.popleft():
                     case AcceptConnection(subprotocol=subprotocol) if subprotocol == SUBPROTOCOL:
                         # Messages the server sent at once came in the same read.
-                        return WebSocket(link, ws, events)
+                        return WebSocket(link, ws, events, headers)
                     case AcceptConnection(subprotocol=subprotocol):
                         raise anyio.BrokenResourceError("the server speaks %r, not %r" % (subprotocol, SUBPROTOCOL))
                     case RejectConnection(status_code=status):
@@ -195,10 +203,12 @@ async def _server_handshake(link: anyio.abc.ByteStream) -> WebSocket:
         while True:
             for event in await _handshake_step(link, ws):
                 match event:
-                    case Request(target=target, subprotocols=offered) if target == PATH and SUBPROTOCOL in offered:
+                    case Request(target=target, subprotocols=offered, extra_headers=headers) if (
+                        target == PATH and SUBPROTOCOL in offered
+                    ):
                         await link.send(ws.send(AcceptConnection(subprotocol=SUBPROTOCOL)))
                         # The accept starts the connection, which reads what came after the request.
-                        return WebSocket(link, ws, collections.deque(ws.events()))
+                        return WebSocket(link, ws, collections.deque(ws.events()), headers)
                     case Request(target=target):
                         status = 400 if target == PATH else 404
                         await link.send(ws.send(RejectConnection(status_code=status)))

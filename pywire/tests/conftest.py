@@ -407,8 +407,8 @@ async def an_opener(kind: MessageKind, path: str) -> AsyncIterator[edge.Opener]:
                 yield opener
         case "websocket":
 
-            async def open_websocket() -> anyio.abc.ByteStream:
-                return await websocket.connecting(await anyio.connect_unix(path), "localhost")
+            async def open_websocket(headers: Headers) -> anyio.abc.ByteStream:
+                return await websocket.connecting(await anyio.connect_unix(path), "localhost", headers)
 
             yield open_websocket
 

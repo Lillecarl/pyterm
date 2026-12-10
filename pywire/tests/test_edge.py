@@ -13,6 +13,7 @@ from test_websocket import _to_the_end, a_raw_client
 
 from pywire import edge, websocket
 from pywire.framing import frame
+from pywire.mux import Headers
 from pywire.tunnel import TunnelServer
 from pywire.websocket import WebSocketServer
 
@@ -52,7 +53,7 @@ async def test_one_side_ending_leaves_the_other_linger_then_closes_both(monkeypa
 async def test_an_upstream_that_will_not_open_closes_only_its_carrier() -> None:
     opened = 0
 
-    async def opener() -> anyio.abc.ByteStream:
+    async def opener(headers: Headers) -> anyio.abc.ByteStream:
         nonlocal opened
         opened += 1
         raise anyio.BrokenResourceError("no upstream")
@@ -77,7 +78,7 @@ async def test_an_upstream_that_will_not_open_closes_only_its_carrier() -> None:
 async def test_an_upstream_too_slow_to_open_closes_its_carrier(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(edge, "OPEN_WAIT", 0.1)
 
-    async def opener() -> anyio.abc.ByteStream:
+    async def opener(headers: Headers) -> anyio.abc.ByteStream:
         await anyio.sleep_forever()
         raise AssertionError
 

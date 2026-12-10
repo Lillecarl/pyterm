@@ -23,7 +23,7 @@ import anyio.abc
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from pywire.framing import FramingError, frame, read_message
-from pywire.mux import LINK_ERRORS, Mux, Side
+from pywire.mux import LINK_ERRORS, SESSION_HEADER, Headers, Mux, RequestAttribute, Side
 from pywire.signal import Signal
 from pywire.tunnel import MAX_MESSAGE, OUTER, TUNNEL, MessageServer
 
@@ -36,8 +36,14 @@ LINGER: Final = 5.0
 CARRIER_ENDS: Final = (*LINK_ERRORS, anyio.IncompleteRead, FramingError)
 """What ends one carrier and no other."""
 
-Opener = Callable[[], Awaitable[anyio.abc.ByteStream]]
-"""Opens one upstream stream of gRPC messages: a tunnel call, or a WebSocket."""
+FORWARDED: Final = frozenset({SESSION_HEADER})
+"""Headers an edge copies from an arriving carrier's request to its upstream one.
+
+So the balancer past the edge keeps a session's carriers on one backend too.
+"""
+
+Opener = Callable[[Headers], Awaitable[anyio.abc.ByteStream]]
+"""Opens one upstream stream of gRPC messages, whose request carries the headers: a tunnel call, or a WebSocket."""
 
 Connect = Callable[[], Awaitable[anyio.abc.ByteStream]]
 """Opens one link to the upstream: a socket, or a TLS stream on one."""
@@ -84,13 +90,13 @@ class TunnelOpener:
             finally:
                 tasks.cancel_scope.cancel()
 
-    async def __call__(self) -> anyio.abc.ByteStream:
+    async def __call__(self, headers: Headers = ()) -> anyio.abc.ByteStream:
         """A new tunnel call. It waits while the outer mux is down; the edge's `OPEN_WAIT` bounds that."""
         while True:
             outer = self._outer
             if outer is not None and outer.failure is None:
                 with contextlib.suppress(*LINK_ERRORS):
-                    return await outer.open(TUNNEL)
+                    return await outer.open(TUNNEL, headers)
             await self._changed.wait()
 
     async def _keep(self) -> None:
@@ -157,10 +163,15 @@ async def bridge(down: anyio.abc.ByteStream, up: anyio.abc.ByteStream) -> None:
         await _close(up)
 
 
+def forwarded(down: anyio.abc.ByteStream) -> Headers:
+    """The headers of *down*'s request that its upstream request carries on: those in `FORWARDED`."""
+    return [(name, value) for name, value in down.extra(RequestAttribute.headers, ()) if name in FORWARDED]
+
+
 async def _carry(down: anyio.abc.ByteStream, open_upstream: Opener) -> None:
     try:
         with anyio.fail_after(OPEN_WAIT):
-            up = await open_upstream()
+            up = await open_upstream(forwarded(down))
     except CARRIER_ENDS:
         # TimeoutError is an OSError, so a slow upstream lands here too.
         await _close(down)

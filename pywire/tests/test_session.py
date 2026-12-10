@@ -13,9 +13,20 @@ from typing import get_args
 
 import anyio
 import pytest
-from conftest import CARRIERS, SERVER, MessageKind, Network, Sever, a_message_network, an_nginx, behind, message_dialing
+from conftest import (
+    CARRIERS,
+    SERVER,
+    MessageKind,
+    Network,
+    Sever,
+    a_message_network,
+    an_nginx,
+    an_opener,
+    behind,
+    message_dialing,
+)
 
-from pywire import tunnel, websocket
+from pywire import edge, tunnel, websocket
 from pywire.carrier import Arrivals, Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, MuxArrivals, Side
@@ -584,15 +595,55 @@ async def test_a_balancer_that_hashes_the_session_header_resumes_each_session_on
         async with an_nginx(where, backends=2) as front, anyio.create_task_group() as tasks:
             for listener, sessions in zip(listeners, held, strict=True):
                 tasks.start_soon(_an_echo_backend, kind, listener, sessions)
-            while not all(held):
-                async with Session.dialing(redial) as dialer:
-                    channel = await dialer.open("echo")
-                    await channel.send(b"before")
-                    assert await channel.receive() == b"before"
-                    await links[-1].aclose()
-                    await channel.send(b"after")
-                    assert await channel.receive() == b"after"
-                    assert dialer.carriers == 2
+            await _resume_until_each_backend_holds_one(redial, links, held)
             tasks.cancel_scope.cancel()
-        assert all(held), held
-        assert not held[0] & held[1]
+
+
+async def _resume_until_each_backend_holds_one(
+    redial: Redial, links: list[anyio.abc.ByteStream], held: list[set[str]]
+) -> None:
+    """Dial sessions until each backend holds one; sever each session's first carrier and echo across the redial."""
+    while not all(held):
+        async with Session.dialing(redial) as dialer:
+            channel = await dialer.open("echo")
+            await channel.send(b"before")
+            assert await channel.receive() == b"before"
+            await links[-1].aclose()
+            await channel.send(b"after")
+            assert await channel.receive() == b"after"
+            assert dialer.carriers == 2
+    assert not held[0] & held[1]
+
+
+@pytest.mark.parametrize("down", get_args(MessageKind))
+async def test_an_edge_carries_the_session_header_on_to_the_balancer_past_it(down: MessageKind) -> None:
+    """A session dials an edge, which carries it through nginx to one of two backends.
+
+    Without the edge copying `pywire-session` upstream, nginx picks round robin
+    and the redial reaches the backend that forgot the session.
+    """
+    up: MessageKind = "websocket" if down == "tunnel" else "tunnel"
+    with anyio.fail_after(20), tempfile.TemporaryDirectory() as where:
+        held: list[set[str]] = [set(), set()]
+        links: list[anyio.abc.ByteStream] = []
+        path = f"{where}/edge"
+
+        @asynccontextmanager
+        async def redial(session: str) -> AsyncIterator[Carrier]:
+            link = await anyio.connect_unix(path)
+            links.append(link)
+            async with message_dialing(down, link, affinity(session)) as mux:
+                yield mux
+
+        listeners = [await anyio.create_unix_listener(behind(where, up, n)) for n in range(2)]
+        async with (
+            an_nginx(where, backends=2) as front,
+            an_opener(up, front) as opener,
+            SERVER[down].serving(await anyio.create_unix_listener(path)) as arrivals,
+            anyio.create_task_group() as tasks,
+        ):
+            for listener, sessions in zip(listeners, held, strict=True):
+                tasks.start_soon(_an_echo_backend, up, listener, sessions)
+            tasks.start_soon(edge.serve, arrivals, opener)
+            await _resume_until_each_backend_holds_one(redial, links, held)
+            tasks.cancel_scope.cancel()

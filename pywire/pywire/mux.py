@@ -37,10 +37,10 @@ import enum
 import os
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 from urllib.parse import quote, unquote
 
 import anyio
@@ -51,6 +51,7 @@ import h2.connection
 import h2.events
 import h2.exceptions
 import h2.settings
+from anyio import TypedAttributeSet, typed_attribute
 from h2.errors import ErrorCodes
 
 from pywire.carrier import Lane
@@ -76,6 +77,11 @@ Headers = Sequence[tuple[bytes, bytes]]
 """Headers a dialer adds to every request it sends."""
 SPARE_MIN_LIFE: Final = 1.0
 """Seconds a spare lives before a reset of it is replaced. A peer that resets one sooner refuses spares."""
+
+
+class RequestAttribute(TypedAttributeSet):
+    headers: Headers = typed_attribute()
+    """The headers of the request that opened a stream: its gRPC call's, or its WebSocket's upgrade."""
 
 
 def request(
@@ -132,10 +138,12 @@ class Settings:
 class MuxStream(Lane):
     """One stream of a `Mux`."""
 
-    def __init__(self, mux: Mux, ident: int, label: str) -> None:
+    def __init__(self, mux: Mux, ident: int, label: str, requested: Headers = ()) -> None:
         self.mux = mux
         self.ident = ident
         self.label = label
+        self.requested = tuple(requested)
+        """The headers of the call that opened the stream, as `RequestAttribute.headers` gives them."""
         self._outbox = bytearray()
         self._eof_queued = False
         self._eof_sent = False
@@ -148,6 +156,10 @@ class MuxStream(Lane):
 
     def __repr__(self) -> str:
         return f"<MuxStream {self.ident} {self.label!r}>"
+
+    @property
+    def extra_attributes(self) -> Mapping[Any, Callable[[], Any]]:  # Any: anyio's own signature
+        return {RequestAttribute.headers: lambda: self.requested}
 
     def _check_send(self) -> None:
         if self._closed or self._eof_queued:
@@ -326,7 +338,8 @@ class Mux:
             raise RuntimeError("the mux stopped with no failure")
         return self._failure
 
-    async def open(self, label: str) -> MuxStream:
+    async def open(self, label: str, headers: Headers = ()) -> MuxStream:
+        """Open a lane named *label*. A dialer's call carries *headers* after the mux's own."""
         await anyio.lowlevel.checkpoint()
         if self._side is Side.LISTENER:
             return await self._claim(label)
@@ -336,8 +349,9 @@ class Mux:
                 break
             await self._room.wait()
         ident = self._h2.get_next_available_stream_id()
-        self._h2.send_headers(ident, request(b"/" + encode_label(label), extra=self._extra))
-        stream = self._streams[ident] = MuxStream(self, ident, label)
+        sent = request(b"/" + encode_label(label), extra=(*self._extra, *headers))
+        self._h2.send_headers(ident, sent)
+        stream = self._streams[ident] = MuxStream(self, ident, label, sent)
         self._wake()
         return stream
 
@@ -537,7 +551,7 @@ class Mux:
             self._spares.append(ident)
             self._spare.fire()
             return
-        if self._arrived(MuxStream(self, ident, decode_label(path.removeprefix(b"/")))):
+        if self._arrived(MuxStream(self, ident, decode_label(path.removeprefix(b"/")), tuple(headers.items()))):
             self._h2.send_headers(ident, OPENED)
 
     def _status(self, ident: int, headers: dict[bytes, bytes]) -> None:
