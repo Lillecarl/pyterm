@@ -44,12 +44,12 @@ rec {
   aioquic =
     (python.pkgs.aioquic.override { inherit pylsqpack; }).overridePythonAttrs
       {
-        version = "1.9.3-unstable-2026-12-09";
+        version = "1.9.3-unstable-2026-12-11";
         src = fetchFromGitHub {
           owner = "Lillecarl";
           repo = "aioquic";
-          rev = "8b8e9690c1838a7ebccec8481987f873980665fd";
-          hash = "sha256-CQe268pRUqKnwOmK/ghx4e/B8ZBfmiQOXfAvuw+y6UA=";
+          rev = "b3f66ff3f852b9b3cc348e04a0bff00ee8ecc029";
+          hash = "sha256-9hDTXaEGj8OGGPw6gppqzIbpiDlWwN4757TfEjVVYlc=";
         };
       };
 }
