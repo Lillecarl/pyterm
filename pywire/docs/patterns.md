@@ -132,7 +132,10 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
   them, so a publisher can do work only while someone watches.
 - **What a join gets, by kind:**
   - ordered: `Joined(snapshot)`, from a function the publisher gives, such
-    as the log so far. Carl chose the snapshot over the last message.
+    as the log so far. Carl chose the snapshot over the last message. The
+    publisher changes the state the snapshot reads, then calls `send`, with
+    no await between. Each send takes a number before it waits, so a joiner
+    gets each message once: in its snapshot, or as a message.
   - keyed: every key's value.
   - lossy: nothing from before the join.
 - **A slow ordered subscriber is cut.** A send waits for every full
