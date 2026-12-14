@@ -109,6 +109,51 @@ async def test_a_channel_carries_messages_both_ways_and_ends(carrier: str) -> No
                 await near.receive()
 
 
+@pytest.mark.parametrize("side", ["dialer", "listener"])
+async def test_more_channels_at_once_than_a_carrier_queues_still_attach(carrier: str, side: str) -> None:
+    """A carrier refuses lanes past its `pending_opens`: the opener waits for the peer to take some first."""
+    # Over 64, every carrier's `pending_opens`, and under 128, aioquic's stream limit: an
+    # unread channel holds its stream.
+    count = 100
+    with anyio.fail_after(10):
+        async with a_session_over(carrier) as sessions:
+            await sessions.dialer.wait_for_carrier()
+            opener, other = (
+                (sessions.dialer, sessions.listener) if side == "dialer" else (sessions.listener, sessions.dialer)
+            )
+
+            async def one(number: int) -> None:
+                channel = await opener.open("c%d" % (number,))
+                await channel.send(b"x")
+                await channel.aclose()
+
+            async with anyio.create_task_group() as tasks:
+                for number in range(count):
+                    tasks.start_soon(one, number)
+            for _ in range(count):
+                theirs = await other.accept()
+                assert await read_all(theirs) == [b"x"]
+                await theirs.aclose()
+            assert sessions.dialer.carriers == 1
+
+
+async def test_a_resume_with_more_channels_than_a_carrier_queues_attaches_them_all() -> None:
+    count = 150
+    with anyio.fail_after(10):
+        async with a_session_over("mux-inproc") as sessions:
+            await sessions.dialer.wait_for_carrier()
+            mine = [await sessions.dialer.open("c%d" % (number,)) for number in range(count)]
+            theirs = [await sessions.listener.accept() for _ in range(count)]
+            await sessions.cut()
+            await sessions.dialer.wait_for_carrier(2)
+            for channel in mine:
+                await channel.send(b"after")
+                await channel.aclose()
+            for channel in theirs:
+                assert await read_all(channel) == [b"after"]
+            assert sessions.dialer.carriers == 2
+
+
 @pytest.mark.parametrize("seed", range(5))
 async def test_every_message_arrives_once_and_in_order_across_cuts(seed: int) -> None:
     """Channels opened by both sides carry numbered messages while the link is cut at random moments."""

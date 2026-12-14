@@ -156,6 +156,12 @@ class Settings:
     outbox: int = 1 << 20
     """Bytes a channel holds that the peer has not acked. A send waits for room."""
     message_limit: int = 16 << 20
+    attaching: int = 32
+    """Lanes this side opens that the peer has not yet taken, at most.
+
+    Keep it under the peer carrier's `pending_opens`: a carrier refuses lanes
+    past that, and a refused lane costs the whole carrier.
+    """
     hello_timeout: float = 10.0
     redial_delay: float = 0.05
     """The first wait before a redial; it doubles up to `redial_delay_max`."""
@@ -349,8 +355,9 @@ class ChannelBase:
                         message.number > self.wanted and not self._gaps
                     ):
                         raise FramingError("%r on %r, which wants %d" % (message, self, self.wanted))
-                except CARRIER_ERRORS:
+                except CARRIER_ERRORS as error:
                     # The carrier may look alive while this lane is not: only a new carrier mends it.
+                    self.session.last_failure = error
                     self.session._lost()
                     if self._reader is reader:
                         await self._changed.wait()
@@ -541,6 +548,8 @@ class Session:
         self._numbers = itertools.count()
         self._accept_send, self._accept_receive = anyio.create_memory_object_stream[AnyChannel](64)
         self._acks: dict[str, int] = {}
+        self._untaken: set[str] = set()
+        """Channels whose lane this side opened on the current carrier, and the peer has not acked since."""
         self._forgot: list[str] = []
         """Channels forgotten here since the last control write."""
         self._acks_due = Signal()
@@ -670,6 +679,7 @@ class Session:
 
     def _forget(self, channel: ChannelBase) -> None:
         self.channels.pop(channel.key, None)
+        self._untaken.discard(channel.key)
         self._finished.add(channel.key)
         self._forgot.append(channel.key)
         self._acks_due.fire()
@@ -735,6 +745,7 @@ class Session:
         """Serve the channels over *carrier* until it fails."""
         wanted = peer.wanted
         self._finished = {key for key in self._finished if key in wanted}
+        self._untaken = set()
         self._run_done = anyio.Event()
         try:
             with anyio.CancelScope() as self._run_scope:
@@ -783,6 +794,9 @@ class Session:
                     continue
                 if not isinstance(message, Ack):
                     raise FramingError("%r after the hello" % (message,))
+                if message.channel in self._untaken:
+                    self._untaken.discard(message.channel)
+                    self._changed.fire()
                 channel = self.channels.get(message.channel)
                 if channel is not None:
                     await channel._acked(message.wanted)
@@ -824,6 +838,8 @@ class Session:
                 await lane.aclose()
             return
         if attach.channel in self._finished:
+            self._acks.setdefault(attach.channel, 0)
+            self._acks_due.fire()
             with contextlib.suppress(*CARRIER_ERRORS):
                 await lane.aclose()
             return
@@ -834,12 +850,19 @@ class Session:
                 self, attach.channel, attach.label, opener=False
             )
         channel._attach(lane, reader, wanted.get(attach.channel, 0))
+        # Tells the opener the lane left the carrier's queue of lanes to accept.
+        self._ack(channel)
         if fresh:
             with contextlib.suppress(anyio.ClosedResourceError):
                 await self._accept_send.send(channel)
         await channel._pump(lane)
 
     async def _attach_opened(self, carrier: Carrier, channel: AnyChannel, peer_wants: int) -> None:
+        while len(self._untaken) >= self.settings.attaching:
+            await self._changed.wait()
+        if channel.key not in self.channels:
+            return
+        self._untaken.add(channel.key)
         lane = await carrier.open(channel.key)
         await lane.send(frame(_encode(Attach(channel.key, channel.label, channel.kind))))
         channel._attach(lane, BufferedByteReceiveStream(lane), peer_wants)
