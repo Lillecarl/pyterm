@@ -9,7 +9,7 @@ import pytest
 from test_session import Sessions, a_session_over
 
 from pywire.rpc import CallFailed, Calls, NoSuchMethod
-from pywire.session import Session, SessionLost
+from pywire.session import Session, SessionLost, Settings
 
 
 async def echo(payload: bytes) -> bytes:
@@ -58,10 +58,12 @@ async def test_answers_come_back_in_the_order_they_are_ready(carrier: str) -> No
             await leave_nothing_behind(sessions)
 
 
-async def test_failures_and_hundreds_of_calls_leave_nothing_behind() -> None:
+@pytest.mark.parametrize("carrier", ["mux-inproc", "calls-udp", "webtransport-udp"])
+async def test_failures_and_hundreds_of_calls_at_once_leave_nothing_behind(carrier: str) -> None:
+    """Over HTTP/3 too, where 300 calls are more lanes than aioquic's 128 streams at once."""
     with anyio.fail_after(10):
         async with (
-            a_session_over("mux-inproc") as sessions,
+            a_session_over(carrier) as sessions,
             Calls.running(sessions.listener, {"echo": echo, "boom": boom}),
             Calls.running(sessions.dialer) as calls,
         ):
@@ -227,14 +229,30 @@ async def test_parked_calls_take_jobs_and_a_cancelled_one_takes_none() -> None:
             await leave_nothing_behind(sessions)
 
 
-async def test_a_call_never_comes_out_of_accept_and_a_reserved_label_is_refused() -> None:
+async def test_an_answer_over_the_message_limit_fails_that_call_alone() -> None:
+    async def big(payload: bytes) -> bytes:
+        return payload * 2000
+
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc", Settings(message_limit=1000)) as sessions,
+            Calls.running(sessions.listener, {"big": big, "echo": echo}),
+            Calls.running(sessions.dialer) as calls,
+        ):
+            with pytest.raises(CallFailed, match="over the message limit"):
+                await calls.call("big", b"x")
+            assert await calls.call("echo", b"x") == b"x"
+
+
+async def test_either_side_calls_and_a_call_never_comes_out_of_accept() -> None:
     with anyio.fail_after(10):
         async with (
             a_session_over("mux-inproc") as sessions,
-            Calls.running(sessions.listener, {"echo": echo}),
-            Calls.running(sessions.dialer) as calls,
+            Calls.running(sessions.listener, {"echo": echo}) as listener_calls,
+            Calls.running(sessions.dialer, {"echo": echo}) as calls,
         ):
             assert await calls.call("echo", b"x") == b"x"
+            assert await listener_calls.call("echo", b"y") == b"y"
             plain = await sessions.dialer.open("plain")
             assert (await sessions.listener.accept()).label == "plain"
             await plain.aclose()

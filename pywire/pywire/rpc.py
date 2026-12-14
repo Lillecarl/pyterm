@@ -25,7 +25,7 @@ import anyio
 import anyio.abc
 import msgspec
 
-from pywire.session import RESERVED, Channel, Session, SessionLost
+from pywire.session import ENVELOPE, RESERVED, Channel, Session, SessionLost
 
 CALLS = RESERVED + "call"
 """The label of a call's channel."""
@@ -136,7 +136,11 @@ class Calls:
                     with handling:
                         answer = await self._run(request)
                     if answer is not None:
-                        await channel.send(_encode(answer))
+                        encoded = _encode(answer)
+                        if len(encoded) + ENVELOPE > self.session.settings.message_limit:
+                            too_big = "an answer of %d bytes, over the message limit" % (len(encoded),)
+                            encoded = _encode(Failed(Failure.RAISED, too_big))
+                        await channel.send(encoded)
             finally:
                 channel._end()
 
