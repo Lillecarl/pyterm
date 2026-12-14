@@ -87,13 +87,16 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
 | PUSH/PULL, SCATTER/GATHER | **no pattern** | PUSH deals round robin and ignores load. pynixd picks a builder by score. Builders publish their capacity on a keyed topic, and the scheduler calls the one it picks |
 | STREAM, PEER | none | edges carry raw transports; PEER is a session |
 
-## Open for Carl
+## Decided, 2026-12-14
 
-1. **A slow subscriber on an ordered topic.** Each subscriber has its own
-   outbox. When one stays full, either the publisher blocks for everybody
-   (pynixd's log fan-out does this today), or the slow subscriber is cut
-   after a bound and rejoins with the current value.
-2. **Whether lossy is a kind.** Only pymux's sound needs it today.
-3. **Work dispatch.** No PUSH, as above; or a round robin like ZeroMQ's.
-4. **A call whose session is lost.** It fails with `SessionLost` and the
-   caller decides; or pywire retries calls marked safe to repeat.
+1. **A slow subscriber on an ordered topic is cut.** Each subscriber has its
+   own outbox. The publisher waits for a full one only up to a bound; then
+   that subscriber is cut, and it rejoins with the topic's current value. A
+   stuck viewer so never stalls the others, as it does in pynixd's log
+   fan-out today. ZeroMQ's guide does the same ("Suicidal Snail").
+2. **Lossy is a kind**: ordered, keyed and lossy.
+3. **Work dispatch, both ways.** Workers publish their capacity on a keyed
+   topic and the application picks one and calls it. A round-robin helper,
+   which skips full workers, sits on top for simple pools.
+4. **A call whose session is lost fails** with `SessionLost`, and the caller
+   decides. pywire never runs a call twice.
