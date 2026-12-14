@@ -73,8 +73,10 @@ The kinds come from what pymux and pynixd send today, not from ZeroMQ's names:
 - **Frames are ordered, built late.** A mirror frame is a delta against the
   frame before it, so a sent frame must arrive. pymux builds it only when the
   writer gets to it, so a slow peer gets the newest screen. pywire gives an
-  ordered channel `await channel.writable()`: the sender builds its message
-  once the outbox has room. This takes the place of pymux's queued "turns".
+  ordered channel `await channel.writable()`: it returns once every message
+  sent so far is written to the lane (built). The lane's flow control, not
+  the outbox, then paces the sender. This takes the place of pymux's queued
+  "turns".
 
 ## The patterns
 

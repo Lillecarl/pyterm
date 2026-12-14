@@ -138,3 +138,23 @@ async def test_a_lossy_channel_counts_what_a_lost_carrier_took(seed: int) -> Non
             assert len(got) + far.missed == count
             assert far.missed >= near.dropped
             assert sessions.dialer.carriers > 1
+
+
+async def test_writable_paces_an_ordered_sender_by_the_lane_not_the_outbox(carrier: str) -> None:
+    """With nobody reading, a sender that waits for `writable` queues far less than its outbox holds."""
+    settings = Settings(outbox=16 << 20)
+    message = b"x" * 10_000
+    with anyio.fail_after(10):
+        async with a_session_over(carrier, settings) as sessions:
+            near: Channel = await sessions.dialer.open("frames")
+            sent = 0
+            with anyio.move_on_after(0.2):
+                while True:
+                    await near.writable()
+                    await near.send(message)
+                    sent += 1
+            assert 0 < sent * len(message) < settings.outbox // 4
+            far = await sessions.listener.accept()
+            assert isinstance(far, Channel)
+            for _ in range(sent):
+                assert await far.receive() == message

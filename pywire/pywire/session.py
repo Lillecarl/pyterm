@@ -447,6 +447,18 @@ class Channel(ChannelBase):
             raise FramingError("%r on %r" % (message, self))
         return message.payload
 
+    async def writable(self) -> None:
+        """Until a lane carries the channel and every message sent so far is written to it.
+
+        Build a message here that should be as new as possible, such as a frame
+        that is a delta against the one before it. The lane's flow control then
+        paces the sender, not the outbox.
+        """
+        while self._lane is None or self._sent < self.outbox.next_number:
+            self.session._check()
+            await self._changed.wait()
+        self.session._check()
+
 
 class LossyChannel(Channel):
     """The newest messages, in order: a `send` never waits.
