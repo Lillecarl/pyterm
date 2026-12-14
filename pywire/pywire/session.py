@@ -392,7 +392,9 @@ class ChannelBase:
         """Send `End` after everything sent before it. The peer's reading ends once it has them all."""
         if self._ending:
             return
-        await self._room(0)
+        # Another aclose, or an `_end`, may end the channel while this one waits: it is ended either way.
+        with contextlib.suppress(anyio.ClosedResourceError):
+            await self._room(0)
         self._end()
 
     def _end(self) -> None:
