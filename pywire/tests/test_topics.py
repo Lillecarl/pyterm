@@ -8,7 +8,7 @@ from test_rpc import close, leave_nothing_behind
 from test_session import a_session_over
 
 from pywire.session import Settings, Update
-from pywire.topics import Joined, KeyedSubscription, KeyedTopic, Topic, Topics
+from pywire.topics import Joined, KeyedSubscription, KeyedTopic, LossyTopic, Topic, Topics
 
 
 async def updates(subscription: KeyedSubscription, count: int) -> list[Update]:
@@ -43,7 +43,7 @@ async def test_an_ordered_subscriber_gets_the_snapshot_then_each_message_in_orde
                     await log.write(b"%d" % (number,))
                 assert [await subscription.receive() for _ in range(20)] == [b"%d" % (n,) for n in range(20)]
             await leave_nothing_behind(sessions)
-            assert log.topic._subscribers == set()
+            assert not log.topic.subscribers
 
 
 async def test_a_slow_subscriber_is_cut_reads_what_it_has_and_rejoins_with_a_new_snapshot() -> None:
@@ -74,6 +74,32 @@ async def test_a_slow_subscriber_is_cut_reads_what_it_has_and_rejoins_with_a_new
             assert slow.rejoins == 1
             await log.write(b"after")
             assert await slow.receive() == await fast.receive() == b"after"
+
+
+async def test_a_lossy_subscriber_gets_the_newest_messages_and_counts_what_dropped(carrier: str) -> None:
+    """10 MB: more than any carrier buffers on an attached lane, such as SSH's 2 MB window."""
+    count, padding = 1000, b"." * 10_000
+    sound = LossyTopic("sound", outbox=40_000)
+    with anyio.fail_after(10):
+        async with (
+            a_session_over(carrier) as sessions,
+            Topics.running(sessions.listener, [sound]),
+            Topics.running(sessions.dialer) as topics,
+        ):
+            async with topics.subscribe_lossy("sound") as subscription:
+                await sound.subscribers.wait(1)
+                (served,) = sound.subscribers
+                for number in range(count):
+                    await sound.send(b"%d " % (number,) + padding)
+                assert served.outbox.size <= 40_000
+                got: list[int] = []
+                while not got or got[-1] != count - 1:
+                    got.append(int((await subscription.receive()).split()[0]))
+                assert got == sorted(got)
+                assert served.dropped > 0
+                assert len(got) + subscription.missed == count
+            await leave_nothing_behind(sessions)
+            assert not sound.subscribers
 
 
 async def test_an_ordered_message_over_a_subscriber_s_message_limit_fails_the_send_and_sends_nothing() -> None:
@@ -111,7 +137,7 @@ async def test_a_keyed_subscriber_gets_every_value_then_each_change(carrier: str
                 await sizes.remove("window 2")
                 assert await updates(subscription, 2) == [Update("window 1", b"100x30"), Update("window 2", None)]
             await leave_nothing_behind(sessions)
-            assert sizes._subscribers == set()
+            assert not sizes.subscribers
 
 
 async def test_one_topic_serves_many_sessions_and_a_lost_one_costs_the_others_nothing() -> None:
@@ -134,7 +160,7 @@ async def test_one_topic_serves_many_sessions_and_a_lost_one_costs_the_others_no
                 await first.listener._changed.wait()
             await focus.put("pane", b"2")
             assert await second_subscription.receive() == Update("pane", b"2")
-            assert len(focus._subscribers) == 1
+            assert len(focus.subscribers) == 1
 
 
 async def test_a_subscription_to_a_topic_nobody_publishes_waits() -> None:

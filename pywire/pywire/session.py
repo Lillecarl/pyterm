@@ -517,6 +517,10 @@ class LossyChannel(Channel):
     def dropped(self) -> int:
         return cast("LossyOutbox", self.outbox).dropped
 
+    def _hold(self, outbox: int) -> None:
+        """Hold *outbox* bytes: for a channel the peer opened, before its first send."""
+        self.outbox = LossyOutbox(outbox)
+
     async def send(self, payload: bytes) -> None:
         self._check_send(len(payload))
         self.session._check()
