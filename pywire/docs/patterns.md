@@ -114,6 +114,10 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
   waits for it. Topics use the same.
 - A side that runs no `Calls.running` leaves a call to it waiting until the
   caller cancels it or the session is lost.
+- **Each call in flight holds a lane.** Over HTTP/3 a carrier has 128
+  streams at once (aioquic's default). More calls wait for a stream, and so
+  does every new channel. 300 quick calls at once pass, but 128 parked calls,
+  such as workers waiting for jobs, would hold every stream.
 
 ## Decided, 2026-12-14
 
