@@ -90,7 +90,7 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
 | REQ/REP, DEALER/ROUTER, CLIENT/SERVER | **calls**: a request with an id, many in flight, each answered or failed (built: `pywire.rpc`) | no lockstep, no envelope; replaces pymux's ~30 hand-written ask/answer pairs (Lillecarl/pyterm#1100) |
 | ROUTER's identities | sessions, by id | a send to an unknown session raises |
 | PUB/SUB, XPUB/XSUB, RADIO/DISH | **topics**: a subscriber joins a topic, gets its current value, then each change (built: `pywire.topics`) | subscriptions travel to the publisher, as with XPUB; exact names, not byte prefixes; delivery by the topic's kind |
-| PUSH/PULL, SCATTER/GATHER | **dispatch**: workers pull jobs from a queue and send each result back (built: `pywire.dispatch`) | PUSH deals round robin and ignores load. A pywire worker takes a job only into a free slot |
+| PUSH/PULL, SCATTER/GATHER | **dispatch**: workers pull jobs from a queue and send each result back (built: `pywire.dispatch`); or a pool calls the least-loaded worker (built: `pywire.push`) | PUSH deals round robin and ignores load. A pywire worker takes a job only into a free slot |
 | STREAM, PEER | none | edges carry raw transports; PEER is a session |
 
 ### Calls, as built
@@ -103,10 +103,12 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
 - **The caller's `End` before an answer cancels the call.** The server reads
   the channel while the handler runs, and cancels the handler at that `End`.
   An answer given just as the caller left is lost. The caller wanted none,
-  but the handler ran. A job that must not be lost so goes through dispatch,
-  not through a call.
-- **Three outcomes**: `CallFailed` (the handler raised), `NoSuchMethod`, and
-  `SessionLost`, when the caller cannot know whether the handler ran.
+  but the handler ran. A job that must not be lost so goes through a
+  dispatch queue, not through a call.
+- **Four outcomes**: `CallFailed` (the handler raised), `NoSuchMethod`,
+  `CallUnanswered` (the server stopped answering calls while the handler
+  ran), and `SessionLost`. After the last two the caller cannot know whether
+  the handler ran.
 - **Labels that start with `~` are pywire's own.** `Session.accept` never
   returns their channels, and `Session.open` refuses such a label. A pattern
   takes its channels with `Session.accept_reserved(label)`, which keeps them
@@ -174,6 +176,39 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
 - **A worker for a name the peer does not feed waits.**
 - **A worker cannot lower its slots while it runs** (Lillecarl/pyterm#1131).
 
+### Push, as built
+
+`pywire.push` sends each job to the least-loaded worker, on top of keyed
+topics and calls.
+
+- **A worker publishes its load.** An `Offer` runs a handler as a method of
+  the worker's `Calls`, and puts `Load(slots, taken)` under the method's
+  name on the keyed topic `~load`, which the worker's `Topics` publishes.
+- **A `Pool` joins each worker session** with the caller's own `Calls` and
+  `Topics`. Acceptors compete for a session's channels, so the pool never
+  runs its own.
+- **`pool.run(payload)` calls the worker with the most free slots.** Equals
+  take turns. With every worker full, or none, the job waits for a slot.
+- **The pool counts its own calls in flight** beside the published load,
+  which arrives a round trip late. A burst so spreads over the workers.
+- **The worker holds itself to its slots.** A call over them waits at the
+  worker. A late load or a second pool so never runs more.
+- **A lost job is the caller's.** `SessionLost` or an unanswered call gives
+  `JobLost`; a handler that raised gives `JobFailed`. pywire never retries.
+- **A node passes `JobLost` up**, both ways. An offer's handler that raises
+  `JobLost` answers with `Lost`, not as a raise, so the pool above raises
+  `JobLost`. A pull worker whose handler is `pool.run` already sends `Lost`.
+- **`offer.withdraw()`** takes the worker out of every pool. Jobs it holds
+  still finish. Push has no lossless stop like the queue's: a job sent just
+  before the withdraw arrives still runs, but one sent to a worker that
+  left `Calls.running` gets no answer.
+- **A worker that ends its load subscription loses its jobs in flight.** It
+  may have left `Calls.running` first, and a call to it then waits for ever,
+  so the pool ends those calls with `JobLost`.
+- **A job is a call**, with both gaps of calls: each job in flight holds a
+  lane (Lillecarl/pyterm#1129), and an answer given just as the caller left
+  is lost. A job that must not be lost goes through the queue.
+
 ## Decided, 2026-12-14
 
 1. **A slow subscriber on an ordered topic is cut.** Each subscriber has its
@@ -195,6 +230,6 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
    of builders both pulls from the node above and serves the nodes below.
    Settled when dispatch was built: a worker pulls on one channel per
    queue, and a lost job goes back to the application as `JobLost`. The
-   push helper is wanted too, on top of keyed topics and calls.
+   push helper is built too, on top of keyed topics and calls.
 4. **A call whose session is lost fails** with `SessionLost`, and the caller
    decides. pywire never runs a call twice.
