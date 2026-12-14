@@ -89,7 +89,7 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
 | PAIR, CHANNEL | a channel | built |
 | REQ/REP, DEALER/ROUTER, CLIENT/SERVER | **calls**: a request with an id, many in flight, each answered or failed (built: `pywire.rpc`) | no lockstep, no envelope; replaces pymux's ~30 hand-written ask/answer pairs (Lillecarl/pyterm#1100) |
 | ROUTER's identities | sessions, by id | a send to an unknown session raises |
-| PUB/SUB, XPUB/XSUB, RADIO/DISH | **topics**: a subscriber joins a topic, gets its current value, then each change | subscriptions travel to the publisher, as with XPUB; exact names, not byte prefixes; delivery by the topic's kind |
+| PUB/SUB, XPUB/XSUB, RADIO/DISH | **topics**: a subscriber joins a topic, gets its current value, then each change (built: `pywire.topics`) | subscriptions travel to the publisher, as with XPUB; exact names, not byte prefixes; delivery by the topic's kind |
 | PUSH/PULL, SCATTER/GATHER | **no pattern** | PUSH deals round robin and ignores load. pynixd picks a builder by score. Builders publish their capacity on a keyed topic, and the scheduler calls the one it picks |
 | STREAM, PEER | none | edges carry raw transports; PEER is a session |
 
@@ -118,6 +118,33 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
   streams at once (aioquic's default). More calls wait for a stream, and so
   does every new channel. 300 quick calls at once pass, but 128 parked calls,
   such as workers waiting for jobs, would hold every stream.
+
+### Topics, as built
+
+- **A subscription is one channel of the topic's kind**, labelled
+  `~topic/<name>`. The subscriber opens it. The name is in the label, not in
+  a first message, because a keyed or lossy outbox may replace or drop a
+  first message.
+- **A topic belongs to no session.** One `Topic`, `KeyedTopic` or
+  `LossyTopic` serves every session that runs `Topics.running` with it. A
+  subscriber that leaves or loses its session costs the others nothing.
+  `topic.subscribers` counts the subscribers, and `wait(count)` waits for
+  them, so a publisher can do work only while someone watches.
+- **What a join gets, by kind:**
+  - ordered: `Joined(snapshot)`, from a function the publisher gives, such
+    as the log so far. Carl chose the snapshot over the last message.
+  - keyed: every key's value.
+  - lossy: nothing from before the join.
+- **A slow ordered subscriber is cut.** A send waits for every full
+  subscriber at once, up to `cut_after` seconds, then cuts the ones still
+  full. A cut subscriber reads what it has, then rejoins on its own and reads
+  a new `Joined`. It so misses nothing, and the gap is marked.
+- **A message over a subscriber's message limit fails the send**, and
+  nothing is sent to anyone.
+- **A subscription to a name the peer does not publish waits**, as does one
+  of another kind.
+- **Each subscription holds a lane for its whole life.** Over HTTP/3 that
+  is one of 128 streams (Lillecarl/pyterm#1129).
 
 ## Decided, 2026-12-14
 
