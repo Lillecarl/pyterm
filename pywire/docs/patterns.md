@@ -87,11 +87,33 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
 | ZeroMQ | pywire | notes |
 | --- | --- | --- |
 | PAIR, CHANNEL | a channel | built |
-| REQ/REP, DEALER/ROUTER, CLIENT/SERVER | **calls**: a request with an id, many in flight, each answered or failed | no lockstep, no envelope; replaces pymux's ~30 hand-written ask/answer pairs (Lillecarl/pyterm#1100) |
+| REQ/REP, DEALER/ROUTER, CLIENT/SERVER | **calls**: a request with an id, many in flight, each answered or failed (built: `pywire.rpc`) | no lockstep, no envelope; replaces pymux's ~30 hand-written ask/answer pairs (Lillecarl/pyterm#1100) |
 | ROUTER's identities | sessions, by id | a send to an unknown session raises |
 | PUB/SUB, XPUB/XSUB, RADIO/DISH | **topics**: a subscriber joins a topic, gets its current value, then each change | subscriptions travel to the publisher, as with XPUB; exact names, not byte prefixes; delivery by the topic's kind |
 | PUSH/PULL, SCATTER/GATHER | **no pattern** | PUSH deals round robin and ignores load. pynixd picks a builder by score. Builders publish their capacity on a keyed topic, and the scheduler calls the one it picks |
 | STREAM, PEER | none | edges carry raw transports; PEER is a session |
+
+### Calls, as built
+
+- **One ordered channel per call.** The channel's key is the call's id. The
+  caller sends a `Request` (method and payload), and the server sends one
+  answer: `Returned`, or `Failed` when the handler raised or has no such
+  method. A shared channel with ids would put a large answer in front of
+  every other call.
+- **The caller's `End` before an answer cancels the call.** The server reads
+  the channel while the handler runs, and cancels the handler at that `End`.
+  A parked call, such as a worker's request for a job, so never takes a job
+  for a caller that left. One answered just as the caller left is lost:
+  closing that gap needs an ack of the answer, left for dispatch.
+- **Three outcomes**: `CallFailed` (the handler raised), `NoSuchMethod`, and
+  `SessionLost`, when the caller cannot know whether the handler ran.
+- **Labels that start with `~` are pywire's own.** `Session.accept` never
+  returns their channels, and `Session.open` refuses such a label. A pattern
+  takes its channels with `Session.accept_reserved(label)`, which keeps them
+  from the first one on, so a call that arrives before the server is ready
+  waits for it. Topics use the same.
+- A side that runs no `Calls.running` leaves a call to it waiting until the
+  caller cancels it or the session is lost.
 
 ## Decided, 2026-12-14
 

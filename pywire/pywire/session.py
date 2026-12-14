@@ -15,6 +15,10 @@ when a heartbeat passed with nothing else to say, and the dialer's `Bye`.
 Each channel has a lane of its own, which starts with `Attach` and then
 carries numbered `Data`, or `Put` on a keyed channel, and one `End`. Only the side that opened a channel
 attaches it again on a new carrier.
+
+A label that starts with `RESERVED` belongs to one of pywire's patterns, such
+as `pywire.rpc`: its channels come out of `Session.accept_reserved`, never
+out of `Session.accept`.
 """
 
 from __future__ import annotations
@@ -33,13 +37,17 @@ import anyio.abc
 import anyio.lowlevel
 import msgspec
 from anyio.streams.buffered import BufferedByteReceiveStream
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from pywire.carrier import Arrivals, Carrier, Lane
 from pywire.framing import FramingError, frame, read_message
 from pywire.mux import SESSION_HEADER, Headers
 from pywire.signal import Signal
 
-CONTROL = "~control"
+RESERVED = "~"
+"""Labels that start with this belong to pywire: `Session.accept` never returns their channels."""
+
+CONTROL = RESERVED + "control"
 """The label of a carrier's control lane."""
 
 Redial = Callable[[str], AbstractAsyncContextManager[Carrier]]
@@ -377,8 +385,14 @@ class ChannelBase:
         """Send `End` after everything sent before it. The peer's reading ends once it has them all."""
         if self._ending:
             return
-        self._ending = True
         await self._room(0)
+        self._end()
+
+    def _end(self) -> None:
+        """`aclose` without waiting for room: safe where no await may run, such as a cancelled call."""
+        if self._ending:
+            return
+        self._ending = True
         self.outbox.push(End(self.outbox.next_number))
         self._changed.fire()
 
@@ -535,6 +549,17 @@ CHANNELS: dict[Kind, type[AnyChannel]] = {made.kind: made for made in (Channel, 
 """The class of each kind, to make a channel that a peer attached."""
 
 
+class Arrived(NamedTuple):
+    send: MemoryObjectSendStream[AnyChannel]
+    receive: MemoryObjectReceiveStream[AnyChannel]
+
+
+def _unreserved(label: str) -> str:
+    if label.startswith(RESERVED):
+        raise ValueError("the label %r is pywire's own: it starts with %r" % (label, RESERVED))
+    return label
+
+
 class Session:
     """Channels to one peer. Make one with `Session.dialing`, or take one from `SessionServer.accept`."""
 
@@ -547,6 +572,8 @@ class Session:
         """Channels done with here that the peer may not be done with: kept until its Hello says so."""
         self._numbers = itertools.count()
         self._accept_send, self._accept_receive = anyio.create_memory_object_stream[AnyChannel](64)
+        self._arrivals: dict[str, Arrived] = {}
+        """Per reserved label, the channels the peer opened with it."""
         self._acks: dict[str, int] = {}
         self._untaken: set[str] = set()
         """Channels whose lane this side opened on the current carrier, and the peer has not acked since."""
@@ -592,26 +619,51 @@ class Session:
 
     async def open(self, label: str) -> Channel:
         """An ordered channel: every message arrives, and a full outbox makes a send wait."""
-        return await self._open(Channel(self, self._next_key(), label, opener=True))
+        return await self._open(Channel(self, self._next_key(), _unreserved(label), opener=True))
 
     async def open_keyed(self, label: str) -> KeyedChannel:
         """A keyed channel: the newest value per key arrives, and a put never waits."""
-        return await self._open(KeyedChannel(self, self._next_key(), label, opener=True))
+        return await self._open(KeyedChannel(self, self._next_key(), _unreserved(label), opener=True))
 
     async def open_lossy(self, label: str, outbox: int) -> LossyChannel:
         """A lossy channel whose outbox holds *outbox* bytes: beyond that its oldest unsent message drops."""
-        return await self._open(LossyChannel(self, self._next_key(), label, opener=True, limit=outbox))
+        return await self._open(LossyChannel(self, self._next_key(), _unreserved(label), opener=True, limit=outbox))
+
+    async def open_reserved(self, label: str) -> Channel:
+        """An ordered channel with a reserved *label*, which the peer takes with `accept_reserved`."""
+        if not label.startswith(RESERVED):
+            raise ValueError("the label %r does not start with %r" % (label, RESERVED))
+        return await self._open(Channel(self, self._next_key(), label, opener=True))
 
     def _next_key(self) -> str:
         return "%s%d" % ("d" if self.dialer else "l", next(self._numbers))
 
+    def _arrived(self, label: str) -> Arrived:
+        """The channels the peer opened with the reserved *label*, kept from the first one on."""
+        arrived = self._arrivals.get(label)
+        if arrived is None:
+            arrived = self._arrivals[label] = Arrived(*anyio.create_memory_object_stream[AnyChannel](64))
+            if self._failure is not None:
+                arrived.send.close()
+        return arrived
+
+    async def accept_reserved(self, label: str) -> AnyChannel:
+        """The next channel the peer opened with the reserved *label*. For pywire's own patterns."""
+        try:
+            return await self._arrived(label).receive.receive()
+        except anyio.EndOfStream:
+            self._check()
+            raise
+
     async def _open[C: AnyChannel](self, channel: C) -> C:
+        await anyio.lowlevel.checkpoint_if_cancelled()
         self._check()
         self.channels[channel.key] = channel
         # No await from the line above to here: `_run` attaches the channels it finds, this the rest.
         if self._run_tasks is not None and self._carrier is not None:
             self._run_tasks.start_soon(self._guarded, self._attach_opened, self._carrier, channel, 0)
-        await anyio.lowlevel.checkpoint()
+        # Shielded: a cancel here would leave a channel in `channels` that nobody holds.
+        await anyio.lowlevel.cancel_shielded_checkpoint()
         return channel
 
     async def accept(self) -> AnyChannel:
@@ -658,6 +710,8 @@ class Session:
         if self._failure is None:
             self._failure = failure
         self._accept_send.close()
+        for arrived in self._arrivals.values():
+            arrived.send.close()
         if self._run_scope is not None:
             self._run_scope.cancel()
         self._changed.fire()
@@ -853,8 +907,9 @@ class Session:
         # Tells the opener the lane left the carrier's queue of lanes to accept.
         self._ack(channel)
         if fresh:
+            queue = self._arrived(attach.label).send if attach.label.startswith(RESERVED) else self._accept_send
             with contextlib.suppress(anyio.ClosedResourceError):
-                await self._accept_send.send(channel)
+                await queue.send(channel)
         await channel._pump(lane)
 
     async def _attach_opened(self, carrier: Carrier, channel: AnyChannel, peer_wants: int) -> None:
