@@ -3,8 +3,9 @@
 A session runs over one carrier at a time. When the carrier goes, the dialer
 makes a new one and the session resumes on it: each side says, per channel,
 the number of the next message it wants, and the other resends from there
-out of its outbox. A channel delivers each message once and in order, across
-any number of lost carriers.
+out of its outbox. An ordered channel delivers each message once and in
+order, across any number of lost carriers. A keyed or a lossy channel leaves
+out what its `Kind` lets it, and the receiver accepts the gap.
 
 On each carrier the dialer first opens a control lane and sends `Hello`; the
 listener answers with its own. Acks travel on the control lane, never behind
@@ -12,7 +13,7 @@ data a peer is not reading. So do `Forgot` for a channel done with, `Ping`
 when a heartbeat passed with nothing else to say, and the dialer's `Bye`.
 
 Each channel has a lane of its own, which starts with `Attach` and then
-carries numbered `Data` and one `End`. Only the side that opened a channel
+carries numbered `Data`, or `Put` on a keyed channel, and one `End`. Only the side that opened a channel
 attaches it again on a new carrier.
 """
 
@@ -21,10 +22,11 @@ from __future__ import annotations
 import contextlib
 import itertools
 import secrets
-from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import ClassVar, NamedTuple
 
 import anyio
 import anyio.abc
@@ -85,9 +87,21 @@ class Bye(msgspec.Struct, frozen=True, tag="bye"):
     """The dialer closed the session: the listener need not wait for it to come back."""
 
 
+class Kind(StrEnum):
+    """What a channel does when its peer is slow. Both directions of a channel share it."""
+
+    ORDERED = "ordered"
+    """Every message arrives, in order: a full outbox makes `send` wait."""
+    KEYED = "keyed"
+    """The newest value per key: a new value takes the place of the unacked one."""
+    LOSSY = "lossy"
+    """The newest messages: a full outbox drops its oldest unsent message."""
+
+
 class Attach(msgspec.Struct, frozen=True, tag="attach"):
     channel: str
     label: str
+    kind: Kind = Kind.ORDERED
 
 
 class Data(msgspec.Struct, frozen=True, tag="data"):
@@ -95,12 +109,20 @@ class Data(msgspec.Struct, frozen=True, tag="data"):
     payload: bytes
 
 
+class Put(msgspec.Struct, frozen=True, tag="put"):
+    """A keyed channel's value for *key*; None says the key is gone."""
+
+    number: int
+    key: str
+    payload: bytes | None
+
+
 class End(msgspec.Struct, frozen=True, tag="end"):
     number: int
 
 
 type ControlMessage = Hello | Ack | Forgot | Ping | Bye
-type LaneMessage = Attach | Data | End
+type LaneMessage = Attach | Data | Put | End
 
 _encode = msgspec.msgpack.Encoder().encode
 _control = msgspec.msgpack.Decoder(ControlMessage)
@@ -156,52 +178,141 @@ class Settings:
             raise ValueError("heartbeat_timeout %g is not over heartbeat %g" % (self.heartbeat_timeout, self.heartbeat))
 
 
+@dataclass(slots=True)
+class Entry:
+    number: int
+    encoded: bytes
+    key: str | None = None
+    final: bool = False
+    """The channel's `End`: every kind keeps it until acked."""
+
+
 @dataclass
 class Outbox:
-    """What a channel sent and the peer has not acked, by number."""
+    """What an ordered channel sent and the peer has not acked, by number."""
 
     limit: int
-    entries: deque[tuple[int, bytes]] = field(default_factory=deque)
+    entries: dict[int, Entry] = field(default_factory=dict)
     next_number: int = 0
     size: int = 0
+    low: int = 0
+    """No entry is below this number."""
 
     def has_room(self, size: int) -> bool:
         return not self.entries or self.size + size <= self.limit
 
-    def push(self, message: Data | End) -> None:
+    def push(self, message: Data | Put | End, key: str | None = None) -> None:
         encoded = frame(_encode(message))
-        self.entries.append((self.next_number, encoded))
+        self.entries[self.next_number] = Entry(self.next_number, encoded, key, isinstance(message, End))
         self.next_number += 1
         self.size += len(encoded)
 
     def acked(self, wanted: int) -> bool:
         """Drop everything below *wanted*. True when something went."""
         dropped = False
-        while self.entries and self.entries[0][0] < wanted:
-            self.size -= len(self.entries.popleft()[1])
-            dropped = True
+        while self.low < min(wanted, self.next_number):
+            dropped |= self._remove(self.low) is not None
+            self.low += 1
         return dropped
 
-    def since(self, number: int) -> list[tuple[int, bytes]]:
-        return [(at, encoded) for at, encoded in self.entries if at >= number]
+    def next_from(self, number: int) -> Entry | None:
+        """The first entry at *number* or above."""
+        for at in range(max(number, self.low), self.next_number):
+            entry = self.entries.get(at)
+            if entry is not None:
+                return entry
+        return None
+
+    def written(self, entry: Entry) -> None:
+        """*entry* went out on a lane."""
+
+    def _remove(self, number: int) -> Entry | None:
+        entry = self.entries.pop(number, None)
+        if entry is not None:
+            self.size -= len(entry.encoded)
+        return entry
 
 
-class Channel:
-    """Messages both ways, each delivered once and in order, whatever happens to the carrier.
+@dataclass
+class KeyedOutbox(Outbox):
+    """The newest unacked value per key. It never fills: it holds one entry per key."""
 
-    A `send` only waits for room in the outbox. One task per carrier writes
-    the outbox to the lane, so a cancelled `send` never leaves half a message
-    on it.
+    latest: dict[str, int] = field(default_factory=dict)
+
+    def has_room(self, size: int) -> bool:
+        return True
+
+    def push(self, message: Data | Put | End, key: str | None = None) -> None:
+        if key is not None and key in self.latest:
+            self._remove(self.latest[key])
+        super().push(message, key)
+        if key is not None:
+            self.latest[key] = self.next_number - 1
+
+    def _remove(self, number: int) -> Entry | None:
+        entry = super()._remove(number)
+        if entry is not None and entry.key is not None and self.latest.get(entry.key) == number:
+            del self.latest[entry.key]
+        return entry
+
+
+@dataclass
+class LossyOutbox(Outbox):
+    """Messages not yet written, the newest that fit in `limit`. A written message is gone."""
+
+    dropped: int = 0
+    """Messages that left unwritten, to make room for newer ones."""
+
+    def has_room(self, size: int) -> bool:
+        return True
+
+    def push(self, message: Data | Put | End, key: str | None = None) -> None:
+        if not isinstance(message, End):
+            incoming = len(frame(_encode(message)))
+            while self.entries and self.size + incoming > self.limit:
+                oldest = next(iter(self.entries.values()))
+                if oldest.final:
+                    break
+                self._remove(oldest.number)
+                self.dropped += 1
+        super().push(message, key)
+
+    def written(self, entry: Entry) -> None:
+        if not entry.final and self._remove(entry.number) is None:
+            # Dropped while the lane was writing it: it went out after all.
+            self.dropped -= 1
+
+
+class Update(NamedTuple):
+    """What a keyed channel receives: the newest value of *key*, or None once the key is gone."""
+
+    key: str
+    value: bytes | None
+
+
+class ChannelBase:
+    """What every kind of channel shares: numbered messages, acks, resends and `End`.
+
+    One task per carrier writes the outbox to the lane, so a cancelled send
+    never leaves half a message on it.
     """
 
-    def __init__(self, session: Session, key: str, label: str, *, opener: bool) -> None:
+    kind: ClassVar[Kind]
+    _outbox: ClassVar[type[Outbox]]
+    _carries: ClassVar[type[Data | Put]]
+    _gaps: ClassVar[bool]
+    """Numbers may skip: the sender left messages out on purpose."""
+
+    def __init__(self, session: Session, key: str, label: str, *, opener: bool, limit: int | None = None) -> None:
         self.session = session
         self.key = key
         self.label = label
         self.opener = opener
-        self.outbox = Outbox(session.settings.outbox)
+        self.outbox = self._outbox(session.settings.outbox if limit is None else limit)
         self.wanted = 0
         """The number of the next message this side wants."""
+        self.missed = 0
+        """Messages the peer sent that never arrived here: only a channel whose kind allows gaps misses any."""
         self._sent = 0
         """The number of the next message to write on the current lane."""
         self._ending = False
@@ -213,18 +324,15 @@ class Channel:
         self._reading = anyio.Lock()
 
     def __repr__(self) -> str:
-        return "<Channel %s %r>" % (self.key, self.label)
+        return "<%s %s %r>" % (type(self).__name__, self.key, self.label)
 
-    async def send(self, payload: bytes) -> None:
+    def _check_send(self, size: int) -> None:
         if self._ending:
             raise anyio.ClosedResourceError
-        if len(payload) + ENVELOPE > self.session.settings.message_limit:
-            raise ValueError("a message of %d bytes, over the peer's limit" % (len(payload),))
-        await self._room(len(payload))
-        self.outbox.push(Data(self.outbox.next_number, payload))
-        self._changed.fire()
+        if size + ENVELOPE > self.session.settings.message_limit:
+            raise ValueError("a message of %d bytes, over the peer's limit" % (size,))
 
-    async def receive(self) -> bytes:
+    async def _next(self) -> Data | Put:
         """The next message. `EndOfStream` once the peer's `End` arrived."""
         async with self._reading:
             while True:
@@ -237,7 +345,9 @@ class Channel:
                     continue
                 try:
                     message = _lane.decode(await read_message(reader, self.session.settings.message_limit))
-                    if isinstance(message, Attach) or message.number > self.wanted:
+                    if not isinstance(message, (self._carries, End)) or (
+                        message.number > self.wanted and not self._gaps
+                    ):
                         raise FramingError("%r on %r, which wants %d" % (message, self, self.wanted))
                 except CARRIER_ERRORS:
                     # The carrier may look alive while this lane is not: only a new carrier mends it.
@@ -247,13 +357,14 @@ class Channel:
                     continue
                 if message.number < self.wanted:
                     continue
-                self.wanted += 1
+                self.missed += message.number - self.wanted
+                self.wanted = message.number + 1
                 self.session._ack(self)
                 if isinstance(message, End):
                     self._ended = True
                     await self._forget_if_done()
                     raise anyio.EndOfStream
-                return message.payload
+                return message
 
     async def aclose(self) -> None:
         """Send `End` after everything sent before it. The peer's reading ends once it has them all."""
@@ -271,14 +382,20 @@ class Channel:
         self.session._check()
 
     async def _pump(self, lane: Lane) -> None:
-        """Write the outbox to *lane*, in number order, until the channel is done or the lane fails."""
+        """Write the outbox to *lane*, in number order, until the channel is done or the lane fails.
+
+        It takes the next entry anew after each write: one replaced or dropped meanwhile stays unsent.
+        """
         while not self._done:
-            if self.outbox.next_number > self._sent:
-                for number, encoded in self.outbox.since(self._sent):
-                    await lane.send(encoded)
-                    self._sent = number + 1
-            else:
+            entry = self.outbox.next_from(self._sent)
+            if entry is None:
+                self._sent = self.outbox.next_number
                 await self._changed.wait()
+                continue
+            await lane.send(entry.encoded)
+            self._sent = entry.number + 1
+            self.outbox.written(entry)
+            self._changed.fire()
 
     async def _acked(self, wanted: int) -> None:
         if self.outbox.acked(wanted):
@@ -306,6 +423,99 @@ class Channel:
             await lane.aclose()
 
 
+class Channel(ChannelBase):
+    """Messages both ways, each delivered once and in order, whatever happens to the carrier.
+
+    A `send` waits for room in the outbox.
+    """
+
+    kind = Kind.ORDERED
+    _outbox = Outbox
+    _carries = Data
+    _gaps = False
+
+    async def send(self, payload: bytes) -> None:
+        self._check_send(len(payload))
+        await self._room(len(payload))
+        self.outbox.push(Data(self.outbox.next_number, payload))
+        self._changed.fire()
+
+    async def receive(self) -> bytes:
+        """The next message. `EndOfStream` once the peer's `End` arrived."""
+        message = await self._next()
+        if not isinstance(message, Data):
+            raise FramingError("%r on %r" % (message, self))
+        return message.payload
+
+
+class LossyChannel(Channel):
+    """The newest messages, in order: a `send` never waits.
+
+    A full outbox drops its oldest unsent message and counts it in `dropped`.
+    A message written to a carrier that then fails is not sent again; the
+    receiver counts those in `missed`. `aclose`'s `End` still always arrives.
+    """
+
+    kind = Kind.LOSSY
+    _outbox = LossyOutbox
+    _gaps = True
+    outbox: LossyOutbox
+
+    @property
+    def dropped(self) -> int:
+        return self.outbox.dropped
+
+    async def send(self, payload: bytes) -> None:
+        self._check_send(len(payload))
+        self.session._check()
+        self.outbox.push(Data(self.outbox.next_number, payload))
+        self._changed.fire()
+        await anyio.lowlevel.checkpoint()
+
+
+class KeyedChannel(ChannelBase):
+    """The newest value per key: a `put` never waits.
+
+    A new value takes the place of the key's value the peer has not acked. A
+    carrier that fails costs nothing: the peer gets the newest value of each
+    key it lacks. The receiver sees each key's values in the order put, and
+    only the newest is sure to arrive.
+    """
+
+    kind = Kind.KEYED
+    _outbox = KeyedOutbox
+    _carries = Put
+    _gaps = True
+
+    async def put(self, key: str, value: bytes) -> None:
+        self._check_send(len(key) + len(value))
+        self._push(key, value)
+        await anyio.lowlevel.checkpoint()
+
+    async def remove(self, key: str) -> None:
+        """Say *key* is gone: the peer receives an `Update` whose value is None."""
+        self._check_send(len(key))
+        self._push(key, None)
+        await anyio.lowlevel.checkpoint()
+
+    def _push(self, key: str, value: bytes | None) -> None:
+        self.session._check()
+        self.outbox.push(Put(self.outbox.next_number, key, value), key)
+        self._changed.fire()
+
+    async def receive(self) -> Update:
+        """The next update. `EndOfStream` once the peer's `End` arrived."""
+        message = await self._next()
+        if not isinstance(message, Put):
+            raise FramingError("%r on %r" % (message, self))
+        return Update(message.key, message.payload)
+
+
+type AnyChannel = Channel | KeyedChannel
+CHANNELS: dict[Kind, type[AnyChannel]] = {made.kind: made for made in (Channel, KeyedChannel, LossyChannel)}
+"""The class of each kind, to make a channel that a peer attached."""
+
+
 class Session:
     """Channels to one peer. Make one with `Session.dialing`, or take one from `SessionServer.accept`."""
 
@@ -313,11 +523,11 @@ class Session:
         self.ident = ident
         self.dialer = dialer
         self.settings = settings
-        self.channels: dict[str, Channel] = {}
+        self.channels: dict[str, AnyChannel] = {}
         self._finished: set[str] = set()
         """Channels done with here that the peer may not be done with: kept until its Hello says so."""
         self._numbers = itertools.count()
-        self._accept_send, self._accept_receive = anyio.create_memory_object_stream[Channel](64)
+        self._accept_send, self._accept_receive = anyio.create_memory_object_stream[AnyChannel](64)
         self._acks: dict[str, int] = {}
         self._forgot: list[str] = []
         """Channels forgotten here since the last control write."""
@@ -360,16 +570,30 @@ class Session:
         return self._failure
 
     async def open(self, label: str) -> Channel:
+        """An ordered channel: every message arrives, and a full outbox makes a send wait."""
+        return await self._open(Channel(self, self._next_key(), label, opener=True))
+
+    async def open_keyed(self, label: str) -> KeyedChannel:
+        """A keyed channel: the newest value per key arrives, and a put never waits."""
+        return await self._open(KeyedChannel(self, self._next_key(), label, opener=True))
+
+    async def open_lossy(self, label: str, outbox: int) -> LossyChannel:
+        """A lossy channel whose outbox holds *outbox* bytes: beyond that its oldest unsent message drops."""
+        return await self._open(LossyChannel(self, self._next_key(), label, opener=True, limit=outbox))
+
+    def _next_key(self) -> str:
+        return "%s%d" % ("d" if self.dialer else "l", next(self._numbers))
+
+    async def _open[C: AnyChannel](self, channel: C) -> C:
         self._check()
-        key = "%s%d" % ("d" if self.dialer else "l", next(self._numbers))
-        channel = self.channels[key] = Channel(self, key, label, opener=True)
+        self.channels[channel.key] = channel
         # No await from the line above to here: `_run` attaches the channels it finds, this the rest.
         if self._run_tasks is not None and self._carrier is not None:
             self._run_tasks.start_soon(self._guarded, self._attach_opened, self._carrier, channel, 0)
         await anyio.lowlevel.checkpoint()
         return channel
 
-    async def accept(self) -> Channel:
+    async def accept(self) -> AnyChannel:
         try:
             return await self._accept_receive.receive()
         except anyio.EndOfStream:
@@ -432,14 +656,14 @@ class Session:
             self.last_failure = group.exceptions[0]
             self._lost()
 
-    def _forget(self, channel: Channel) -> None:
+    def _forget(self, channel: ChannelBase) -> None:
         self.channels.pop(channel.key, None)
         self._finished.add(channel.key)
         self._forgot.append(channel.key)
         self._acks_due.fire()
         self._changed.fire()
 
-    def _ack(self, channel: Channel) -> None:
+    def _ack(self, channel: ChannelBase) -> None:
         self._acks[channel.key] = channel.wanted
         self._acks_due.fire()
 
@@ -594,16 +818,18 @@ class Session:
         channel = self.channels.get(attach.channel)
         fresh = channel is None
         if channel is None:
-            channel = self.channels[attach.channel] = Channel(self, attach.channel, attach.label, opener=False)
+            channel = self.channels[attach.channel] = CHANNELS[attach.kind](
+                self, attach.channel, attach.label, opener=False
+            )
         channel._attach(lane, reader, wanted.get(attach.channel, 0))
         if fresh:
             with contextlib.suppress(anyio.ClosedResourceError):
                 await self._accept_send.send(channel)
         await channel._pump(lane)
 
-    async def _attach_opened(self, carrier: Carrier, channel: Channel, peer_wants: int) -> None:
+    async def _attach_opened(self, carrier: Carrier, channel: AnyChannel, peer_wants: int) -> None:
         lane = await carrier.open(channel.key)
-        await lane.send(frame(_encode(Attach(channel.key, channel.label))))
+        await lane.send(frame(_encode(Attach(channel.key, channel.label, channel.kind))))
         channel._attach(lane, BufferedByteReceiveStream(lane), peer_wants)
         await channel._pump(lane)
 

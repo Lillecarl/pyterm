@@ -1,0 +1,140 @@
+"""What each kind of channel does when its peer is slow, and when a carrier goes."""
+
+from __future__ import annotations
+
+import random
+
+import anyio
+import pytest
+from test_session import a_session_over, read_all
+
+from pywire.session import Channel, KeyedChannel, LossyChannel, Settings, Update
+
+
+async def read_updates(channel: KeyedChannel) -> list[Update]:
+    got = []
+    while True:
+        try:
+            got.append(await channel.receive())
+        except anyio.EndOfStream:
+            return got
+
+
+def numbers(got: list[bytes]) -> list[int]:
+    return [int(message.split(b" ")[0]) for message in got]
+
+
+async def test_a_keyed_channel_delivers_the_newest_value_of_each_key(carrier: str) -> None:
+    """Puts far faster than anyone reads never wait, and each key's last value arrives."""
+    keys, rounds, padding = ["a", "b", "c"], 300, b"." * 4000
+    with anyio.fail_after(10):
+        async with a_session_over(carrier) as sessions:
+            near = await sessions.dialer.open_keyed("sizes")
+            for number in range(rounds):
+                for key in keys:
+                    await near.put(key, b"%d " % (number,) + padding)
+            await near.put("gone", b"soon")
+            await near.remove("gone")
+            assert len(near.outbox.entries) <= len(keys) + 1
+            await near.aclose()
+            far = await sessions.listener.accept()
+            assert isinstance(far, KeyedChannel)
+            got = await read_updates(far)
+            assert len(got) < rounds * len(keys)
+            last: dict[str, int | None] = {}
+            for key, value in got:
+                number = None if value is None else numbers([value])[0]
+                if number is not None and last.get(key) is not None:
+                    assert number > (last[key] or 0), key
+                last[key] = number
+            assert last == {**dict.fromkeys(keys, rounds - 1), "gone": None}
+            await far.aclose()
+            assert await read_updates(near) == []
+            await sessions.dialer.wait_idle()
+            await sessions.listener.wait_idle()
+
+
+@pytest.mark.parametrize("seed", range(3))
+async def test_a_keyed_channel_ends_on_the_newest_values_across_cuts(seed: int) -> None:
+    chooser = random.Random(seed)
+    keys, rounds = [str(key) for key in range(5)], 300
+    with anyio.fail_after(20):
+        async with a_session_over("mux-inproc") as sessions:
+            near = await sessions.dialer.open_keyed("state")
+            async with anyio.create_task_group() as tasks:
+
+                async def put() -> None:
+                    for number in range(rounds):
+                        for key in keys:
+                            await near.put(key, b"%d" % (number,))
+                        await anyio.sleep(chooser.uniform(0, 0.001))
+                    await near.aclose()
+
+                async def cutter() -> None:
+                    for _ in range(5):
+                        await anyio.sleep(chooser.uniform(0.005, 0.03))
+                        await sessions.cut()
+
+                tasks.start_soon(put)
+                tasks.start_soon(cutter)
+                far = await sessions.listener.accept()
+                assert isinstance(far, KeyedChannel)
+                last = dict(await read_updates(far))
+            assert last == {key: b"%d" % (rounds - 1,) for key in keys}
+            assert sessions.dialer.carriers > 1
+
+
+async def test_a_lossy_channel_drops_its_oldest_and_counts_each_drop(carrier: str) -> None:
+    count, padding = 2000, b"." * 1000
+    with anyio.fail_after(10):
+        async with a_session_over(carrier) as sessions:
+            near = await sessions.dialer.open_lossy("sound", outbox=4096)
+            for number in range(count):
+                await near.send(b"%d " % (number,) + padding)
+            assert near.outbox.size <= 4096
+            await near.aclose()
+            far = await sessions.listener.accept()
+            assert isinstance(far, LossyChannel)
+            got = numbers(await read_all(far))
+            assert got == sorted(got)
+            assert got[-1] == count - 1
+            assert near.dropped > 0
+            assert far.missed == near.dropped
+            assert len(got) + far.missed == count
+            await far.aclose()
+            assert await read_all(near) == []
+            await sessions.dialer.wait_idle()
+            await sessions.listener.wait_idle()
+
+
+@pytest.mark.parametrize("seed", range(3))
+async def test_a_lossy_channel_counts_what_a_lost_carrier_took(seed: int) -> None:
+    """Messages written to a carrier that then fails are not sent again; the receiver counts them missed."""
+    chooser = random.Random(seed)
+    count = 3000
+    with anyio.fail_after(20):
+        async with a_session_over("mux-inproc") as sessions:
+            near = await sessions.dialer.open_lossy("sound", outbox=8192)
+            async with anyio.create_task_group() as tasks:
+
+                async def send() -> None:
+                    for number in range(count):
+                        await near.send(b"%d " % (number,) + b"." * 100)
+                        if number % 50 == 0:
+                            await anyio.sleep(0.001)
+                    await near.aclose()
+
+                async def cutter() -> None:
+                    for _ in range(5):
+                        await anyio.sleep(chooser.uniform(0.005, 0.03))
+                        await sessions.cut()
+
+                tasks.start_soon(send)
+                tasks.start_soon(cutter)
+                far = await sessions.listener.accept()
+                got = numbers(await read_all(far))
+            assert got == sorted(got)
+            assert got[-1] == count - 1
+            assert len(got) + far.missed == count
+            assert far.missed >= near.dropped
+            assert sessions.dialer.carriers > 1

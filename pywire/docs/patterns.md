@@ -59,11 +59,15 @@ The kinds come from what pymux and pynixd send today, not from ZeroMQ's names:
 | kind | a full channel | after a lost carrier | pymux today | pynixd today |
 | --- | --- | --- | --- | --- |
 | **ordered** | `send` blocks | resends from the peer's wanted number (built) | keys, paste, mouse, commands, clipboard, OSC events, file chunks, acks, the handshake | build dispatch, results, logs, path transfers |
-| **keyed** | never blocks: a new value for a key replaces the unsent one | sends the newest value of every key | `tree`, `watch`, sizes, focus, program status, modes, `forwards` (its `Told` class) | registration, telemetry samples |
-| **lossy** | never blocks: the oldest message drops, and the drop is counted | sends nothing old | sound, `echo`, `behind` | — |
+| **keyed** | never blocks: a new value for a key replaces the unacked one | sends the newest value of each key the peer lacks (built) | `tree`, `watch`, sizes, focus, program status, modes, `forwards` (its `Told` class) | registration, telemetry samples |
+| **lossy** | never blocks: the oldest unsent message drops, and the drop is counted | sends nothing again; the receiver counts what never came (built) | sound, `echo`, `behind` | — |
 
 - **keyed generalizes `CONFLATE`.** ZeroMQ keeps one value per socket. pymux
   needs one value per key on one channel: a size per window, a focus per pane.
+  pymux's `Told` replays every key on a new link because pymux has no resume.
+  A pywire session resumes, so the peer still has what it acked, and the
+  sender resends only the newest values it lacks. `remove(key)` is a value
+  too: the peer gets None, and the outbox lets it go once acked.
 - **lossy drops the oldest, not the newest.** For sound, the newest packet
   is the one worth playing. ZeroMQ's PUB drops the newest.
 - **Frames are ordered, built late.** A mirror frame is a delta against the
