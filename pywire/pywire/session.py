@@ -492,11 +492,11 @@ class LossyChannel(Channel):
     kind = Kind.LOSSY
     _outbox = LossyOutbox
     _gaps = True
-    outbox: LossyOutbox
 
     @property
     def dropped(self) -> int:
-        return self.outbox.dropped
+        outbox = self.outbox
+        return outbox.dropped if isinstance(outbox, LossyOutbox) else 0
 
     async def send(self, payload: bytes) -> None:
         self._check_send(len(payload))
