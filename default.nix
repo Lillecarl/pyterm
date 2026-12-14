@@ -745,6 +745,7 @@ rec {
         "zmqlab-unit"
         "zmqlab-ruff"
         "pywire-unit"
+        "pywire-session"
         "pywire-ruff"
       ];
     };
@@ -1010,6 +1011,7 @@ rec {
     zmqlab-ruff = zmqlab.checks.ruff;
     # The messaging library. Not a gate yet: `checks.all` leaves both out.
     pywire-unit = pywire.checks.unit;
+    pywire-session = pywire.checks.session;
     pywire-ruff = pywire.checks.ruff;
     # The Claude Code encourager with a model that answers from a list.
     pymux-ai-unit = pymux-ai.checks.unit;

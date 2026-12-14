@@ -396,7 +396,8 @@ run needs the ptterm that this collection assembled:
     nix build --file . checks.ptkhx-ruff # its style
     nix build --file . checks.fairclock-unit # fair deadlines (FAIRCLOCK_TESTS narrows it)
     nix build --file . checks.fairclock-ruff # its style
-    nix build --file . checks.pywire-unit # lanes and sessions over every carrier (PYWIRE_TESTS narrows it)
+    nix build --file . checks.pywire-unit # lanes, kinds and calls over every carrier (PYWIRE_TESTS narrows it)
+    nix build --file . checks.pywire-session # sessions over every carrier (PYWIRE_TESTS narrows it)
     nix build --file . checks.pywire-ruff # its style
     nix build --file . checks.zmqlab-unit # the ZeroMQ lab's findings
     nix build --file . checks.zmqlab-ruff # its style
