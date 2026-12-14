@@ -98,5 +98,14 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
 3. **Work dispatch, both ways.** Workers publish their capacity on a keyed
    topic and the application picks one and calls it. A round-robin helper,
    which skips full workers, sits on top for simple pools.
+
+   Carl, later the same day: pynixd will likely move to work stealing, which
+   he expects to be more efficient and to allow more complex graphs of
+   builders. Then a worker pulls: it asks for work when it has room, as in
+   the Guide's load-balancing broker, where a worker says READY first. Over
+   pywire that is a call the worker makes, answered when a job is there, so
+   many calls in flight matter more than the push helper. A node in a graph
+   of builders both pulls from the node above and serves the nodes below.
+   Dispatch is built last, so this is settled then.
 4. **A call whose session is lost fails** with `SessionLost`, and the caller
    decides. pywire never runs a call twice.
