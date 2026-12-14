@@ -9,7 +9,8 @@ out what its `Kind` lets it, and the receiver accepts the gap.
 
 On each carrier the dialer first opens a control lane and sends `Hello`; the
 listener answers with its own. Acks travel on the control lane, never behind
-data a peer is not reading. So do `Forgot` for a channel done with, `Ping`
+data a peer is not reading. So do `Forgot` for a channel done with, `Took`
+for a lane the peer opened and this side took, `Ping`
 when a heartbeat passed with nothing else to say, and the dialer's `Bye`.
 
 Each channel has a lane of its own, which starts with `Attach` and then
@@ -87,6 +88,12 @@ class Forgot(msgspec.Struct, frozen=True, tag="forgot"):
     channel: str
 
 
+class Took(msgspec.Struct, frozen=True, tag="took"):
+    """This side took the lane the peer opened for a channel: see `Settings.attaching`."""
+
+    channel: str
+
+
 class Ping(msgspec.Struct, frozen=True, tag="ping"):
     """Sent on a control lane that had nothing else to carry for a heartbeat."""
 
@@ -129,7 +136,7 @@ class End(msgspec.Struct, frozen=True, tag="end"):
     number: int
 
 
-type ControlMessage = Hello | Ack | Forgot | Ping | Bye
+type ControlMessage = Hello | Ack | Forgot | Took | Ping | Bye
 type LaneMessage = Attach | Data | Put | End
 
 _encode = msgspec.msgpack.Encoder().encode
@@ -575,7 +582,9 @@ class Session:
         """Per reserved label, the channels the peer opened with it."""
         self._acks: dict[str, int] = {}
         self._untaken: set[str] = set()
-        """Channels whose lane this side opened on the current carrier, and the peer has not acked since."""
+        """Channels whose lane this side opened on the current carrier, and the peer has not said `Took` for."""
+        self._took: list[str] = []
+        """Channels whose lane the peer opened and this side took, on the current carrier, since the last control write."""
         self._forgot: list[str] = []
         """Channels forgotten here since the last control write."""
         self._acks_due = Signal()
@@ -798,7 +807,7 @@ class Session:
         """Serve the channels over *carrier* until it fails."""
         wanted = peer.wanted
         self._finished = {key for key in self._finished if key in wanted}
-        self._untaken = set()
+        self._untaken, self._took = set(), []
         self._run_done = anyio.Event()
         try:
             with anyio.CancelScope() as self._run_scope:
@@ -845,11 +854,12 @@ class Session:
                     self._finished.discard(message.channel)
                     self._changed.fire()
                     continue
-                if not isinstance(message, Ack):
-                    raise FramingError("%r after the hello" % (message,))
-                if message.channel in self._untaken:
+                if isinstance(message, Took):
                     self._untaken.discard(message.channel)
                     self._changed.fire()
+                    continue
+                if not isinstance(message, Ack):
+                    raise FramingError("%r after the hello" % (message,))
                 channel = self.channels.get(message.channel)
                 if channel is not None:
                     await channel._acked(message.wanted)
@@ -864,14 +874,19 @@ class Session:
         self._acks.update(self._wanted())
         while True:
             with anyio.move_on_after(self.settings.heartbeat):
-                while not self._acks and not self._forgot and not self._closing:
+                while not self._acks and not self._forgot and not self._took and not self._closing:
                     await self._acks_due.wait()
             if self._closing:
                 await control.send(frame(_encode(Bye())))
                 await anyio.sleep_forever()
             acks, self._acks = self._acks, {}
             forgot, self._forgot = self._forgot, []
-            messages = [Ack(key, wanted) for key, wanted in acks.items()] + [Forgot(key) for key in forgot] or [Ping()]
+            took, self._took = self._took, []
+            messages: list[ControlMessage] = [
+                *(Took(key) for key in took),
+                *(Ack(key, wanted) for key, wanted in acks.items()),
+                *(Forgot(key) for key in forgot),
+            ] or [Ping()]
             await control.send(b"".join(frame(_encode(message)) for message in messages))
 
     async def _accept_lanes(self, carrier: Carrier, wanted: dict[str, int]) -> None:
@@ -890,9 +905,9 @@ class Session:
             with contextlib.suppress(*CARRIER_ERRORS):
                 await lane.aclose()
             return
+        self._took.append(attach.channel)
+        self._acks_due.fire()
         if attach.channel in self._finished:
-            self._acks.setdefault(attach.channel, 0)
-            self._acks_due.fire()
             with contextlib.suppress(*CARRIER_ERRORS):
                 await lane.aclose()
             return
@@ -903,8 +918,6 @@ class Session:
                 self, attach.channel, attach.label, opener=False
             )
         channel._attach(lane, reader, wanted.get(attach.channel, 0))
-        # Tells the opener the lane left the carrier's queue of lanes to accept.
-        self._ack(channel)
         if fresh:
             queue = self._arrived(attach.label).send if attach.label.startswith(RESERVED) else self._accept_send
             with contextlib.suppress(anyio.ClosedResourceError):

@@ -138,9 +138,10 @@ async def test_more_channels_at_once_than_a_carrier_queues_still_attach(carrier:
 
 
 async def test_a_resume_with_more_channels_than_a_carrier_queues_attaches_them_all() -> None:
+    """An `attaching` just under the carrier's 64 still holds when the peer resends every ack at the resume."""
     count = 150
     with anyio.fail_after(10):
-        async with a_session_over("mux-inproc") as sessions:
+        async with a_session_over("mux-inproc", Settings(attaching=60)) as sessions:
             await sessions.dialer.wait_for_carrier()
             mine = [await sessions.dialer.open("c%d" % (number,)) for number in range(count)]
             theirs = [await sessions.listener.accept() for _ in range(count)]
