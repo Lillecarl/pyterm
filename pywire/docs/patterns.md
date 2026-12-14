@@ -1,0 +1,99 @@
+# Messaging patterns: what pywire takes from ZeroMQ
+
+A proposal, for Carl to decide on. Sources: libzmq 4.3.5's `doc/zmq_socket.txt`
+and `doc/zmq_setsockopt.txt` (the source nixpkgs builds), RFC 28/REQREP and
+29/PUBSUB at rfc.zeromq.org, and the zmqlab findings (Lillecarl/pyterm#1107).
+
+## What ZeroMQ does when a peer is slow
+
+Each socket type fixes one action for its "mute state", the state a peer's
+queue is in at its high water mark:
+
+| socket | routing out | mute state |
+| --- | --- | --- |
+| PUB, XPUB, RADIO | fan out | drop, silently |
+| ROUTER | to a named peer | drop, silently (block or error with `ROUTER_MANDATORY`) |
+| REP | back to the asker | drop, or error, if the asker is gone |
+| PUSH, DEALER, REQ, CLIENT, SCATTER | round robin | block |
+| PAIR, CHANNEL | the one peer | block |
+| SERVER, PEER | to a named peer | error (`EAGAIN`, `EHOSTUNREACH`) |
+
+So ZeroMQ ties the delivery policy to the routing shape. A fan-out cannot
+block (until `XPUB_NODROP`), and a round robin cannot drop.
+
+## The lessons
+
+Each option that ZeroMQ added later marks a default that hurt someone:
+
+| ZeroMQ default | the fix it added later | for pywire |
+| --- | --- | --- |
+| ROUTER drops a message to an unknown or full peer, silently | `ROUTER_MANDATORY` | a send to an unknown peer raises; a full peer blocks |
+| XPUB drops at the bound, silently | `XPUB_NODROP` | nothing drops unless the channel's kind says it may, and every drop is counted |
+| messages queue for a peer still connecting, and are lost if it never comes | `IMMEDIATE` | a session's outbox already holds them until a carrier comes or `linger` ends |
+| REQ allows one request at a time, and a lost reply leaves it stuck | `REQ_RELAXED`, `REQ_CORRELATE`, then CLIENT/SERVER | a call carries an id; many calls run at once |
+| the server learns of a new peer only from its first message | `PROBE_ROUTER` | a session server already hands out each session as it arrives |
+| a subscriber that joins late misses what came before | `XPUB_WELCOME_MSG`, and the Guide's Clone pattern | a subscriber gets the current value when it joins |
+| the second peer with an identity is refused | `ROUTER_HANDOVER` | a session that resumes already takes over from its old carrier |
+| `CONFLATE` keeps only one single-frame message | — | a latest-wins channel is one kind of channel, per channel |
+
+Three more come from zmqlab and from the drafts:
+
+- **A reconnect loses and reorders messages** (zmqlab). pywire's session layer
+  already numbers, acks and resends.
+- **High water marks count messages, not bytes.** A 10 MB message counts as
+  one. pywire's outbox counts bytes.
+- **The draft types drop multipart messages and envelopes** (CLIENT, SERVER,
+  RADIO, DISH). An envelope of identity frames is how ROUTER routes a reply,
+  and it leaks into every application. pywire has a labelled lane per channel,
+  and a session id per peer, so it needs no envelope.
+
+## Delivery is the channel's kind, not the pattern's
+
+Carl, 2026-12-14: what a slow peer causes depends on the kind of message, and
+important messages block. So pywire splits ZeroMQ's socket type in two: the
+**pattern** says who receives a message, and the **channel kind** says what a
+full channel does. Any pattern carries any kind.
+
+The kinds come from what pymux and pynixd send today, not from ZeroMQ's names:
+
+| kind | a full channel | after a lost carrier | pymux today | pynixd today |
+| --- | --- | --- | --- | --- |
+| **ordered** | `send` blocks | resends from the peer's wanted number (built) | keys, paste, mouse, commands, clipboard, OSC events, file chunks, acks, the handshake | build dispatch, results, logs, path transfers |
+| **keyed** | never blocks: a new value for a key replaces the unsent one | sends the newest value of every key | `tree`, `watch`, sizes, focus, program status, modes, `forwards` (its `Told` class) | registration, telemetry samples |
+| **lossy** | never blocks: the oldest message drops, and the drop is counted | sends nothing old | sound, `echo`, `behind` | — |
+
+- **keyed generalizes `CONFLATE`.** ZeroMQ keeps one value per socket. pymux
+  needs one value per key on one channel: a size per window, a focus per pane.
+- **lossy drops the oldest, not the newest.** For sound, the newest packet
+  is the one worth playing. ZeroMQ's PUB drops the newest.
+- **Frames are ordered, built late.** A mirror frame is a delta against the
+  frame before it, so a sent frame must arrive. pymux builds it only when the
+  writer gets to it, so a slow peer gets the newest screen. pywire gives an
+  ordered channel `await channel.writable()`: the sender builds its message
+  once the outbox has room. This takes the place of pymux's queued "turns".
+
+## The patterns
+
+ZeroMQ needs a socket type per pattern because one socket shares one pipe per
+peer. pywire has a session per peer and a cheap lane per channel. So most
+patterns are a few lines over `Session.open`, and some are not needed at all.
+
+| ZeroMQ | pywire | notes |
+| --- | --- | --- |
+| PAIR, CHANNEL | a channel | built |
+| REQ/REP, DEALER/ROUTER, CLIENT/SERVER | **calls**: a request with an id, many in flight, each answered or failed | no lockstep, no envelope; replaces pymux's ~30 hand-written ask/answer pairs (Lillecarl/pyterm#1100) |
+| ROUTER's identities | sessions, by id | a send to an unknown session raises |
+| PUB/SUB, XPUB/XSUB, RADIO/DISH | **topics**: a subscriber joins a topic, gets its current value, then each change | subscriptions travel to the publisher, as with XPUB; exact names, not byte prefixes; delivery by the topic's kind |
+| PUSH/PULL, SCATTER/GATHER | **no pattern** | PUSH deals round robin and ignores load. pynixd picks a builder by score. Builders publish their capacity on a keyed topic, and the scheduler calls the one it picks |
+| STREAM, PEER | none | edges carry raw transports; PEER is a session |
+
+## Open for Carl
+
+1. **A slow subscriber on an ordered topic.** Each subscriber has its own
+   outbox. When one stays full, either the publisher blocks for everybody
+   (pynixd's log fan-out does this today), or the slow subscriber is cut
+   after a bound and rejoins with the current value.
+2. **Whether lossy is a kind.** Only pymux's sound needs it today.
+3. **Work dispatch.** No PUSH, as above; or a round robin like ZeroMQ's.
+4. **A call whose session is lost.** It fails with `SessionLost` and the
+   caller decides; or pywire retries calls marked safe to repeat.
