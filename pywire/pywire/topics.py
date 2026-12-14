@@ -217,10 +217,14 @@ class KeyedTopic:
 
     async def put(self, key: str, value: bytes) -> None:
         """`ValueError`, and no change, if a subscriber's session limits messages to less."""
+        self.put_nowait(key, value)
+        await anyio.lowlevel.checkpoint()
+
+    def put_nowait(self, key: str, value: bytes) -> None:
+        """As `put`, with no await: for a `finally` that a cancel runs."""
         self.subscribers.check(len(key) + len(value))
         self.values[key] = value
         self._publish(key, value)
-        await anyio.lowlevel.checkpoint()
 
     async def remove(self, key: str) -> None:
         """Say *key* is gone: each subscriber receives an `Update` whose value is None."""
