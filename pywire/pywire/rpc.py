@@ -75,6 +75,10 @@ class NoSuchMethod(CallFailed):
     """The peer has no handler for the method."""
 
 
+class CallUnanswered(CallFailed):
+    """The peer ended the call with no answer, as it does when it stops answering calls: the handler may have run."""
+
+
 class Calls:
     """Makes calls over a session, and answers the peer's calls with *handlers*, by method name."""
 
@@ -99,14 +103,14 @@ class Calls:
         """The answer of the peer's handler for *method*.
 
         `CallFailed` if the handler raised, `NoSuchMethod` if the peer has none,
-        `SessionLost` if the session went first.
+        `CallUnanswered` if the peer ended the call first, `SessionLost` if the session went first.
         """
         channel = await self.session.open_reserved(CALLS)
         try:
             await channel.send(_encode(Request(method, payload)))
             answer = _answers.decode(await channel.receive())
         except anyio.EndOfStream:
-            raise CallFailed(method, "the peer ended the call unanswered") from None
+            raise CallUnanswered(method, "the peer ended the call unanswered") from None
         finally:
             channel._end()
             self._tasks.start_soon(_drain, channel)

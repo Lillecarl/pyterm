@@ -8,7 +8,7 @@ import anyio
 import pytest
 from test_session import Sessions, a_session_over
 
-from pywire.rpc import CallFailed, Calls, NoSuchMethod
+from pywire.rpc import CallFailed, Calls, CallUnanswered, NoSuchMethod
 from pywire.session import Session, SessionLost, Settings
 
 
@@ -176,6 +176,35 @@ async def test_a_cancelled_call_cancels_its_handler() -> None:
                 tasks.cancel_scope.cancel()
             await cancelled.wait()
             await leave_nothing_behind(sessions)
+
+
+async def test_a_server_that_stops_answering_ends_a_running_call_unanswered() -> None:
+    started = anyio.Event()
+
+    async def parked(payload: bytes) -> bytes:
+        started.set()
+        await anyio.sleep_forever()
+        return payload
+
+    with anyio.fail_after(10):
+        async with a_session_over("mux-inproc") as sessions, Calls.running(sessions.dialer) as calls:
+            async with anyio.create_task_group() as tasks:
+                stop = anyio.Event()
+
+                async def serve() -> None:
+                    async with Calls.running(sessions.listener, {"parked": parked}):
+                        await stop.wait()
+
+                tasks.start_soon(serve)
+                async with anyio.create_task_group() as callers:
+
+                    async def caller() -> None:
+                        with pytest.raises(CallUnanswered):
+                            await calls.call("parked", b"x")
+
+                    callers.start_soon(caller)
+                    await started.wait()
+                    stop.set()
 
 
 async def test_parked_calls_take_jobs_and_a_cancelled_one_takes_none() -> None:
