@@ -30,7 +30,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import ClassVar, NamedTuple
+from typing import ClassVar, NamedTuple, cast
 
 import anyio
 import anyio.abc
@@ -495,8 +495,7 @@ class LossyChannel(Channel):
 
     @property
     def dropped(self) -> int:
-        outbox = self.outbox
-        return outbox.dropped if isinstance(outbox, LossyOutbox) else 0
+        return cast("LossyOutbox", self.outbox).dropped
 
     async def send(self, payload: bytes) -> None:
         self._check_send(len(payload))
