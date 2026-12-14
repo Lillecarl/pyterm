@@ -637,28 +637,31 @@ class Session:
         """A lossy channel whose outbox holds *outbox* bytes: beyond that its oldest unsent message drops."""
         return await self._open(LossyChannel(self, self._next_key(), _unreserved(label), opener=True, limit=outbox))
 
-    async def open_reserved(self, label: str) -> Channel:
-        """An ordered channel with a reserved *label*, which the peer takes with `accept_reserved`."""
+    async def open_reserved[C: AnyChannel](self, label: str, kind: type[C] = Channel, outbox: int | None = None) -> C:
+        """A channel of class *kind* with a reserved *label*, which the peer takes with `accept_reserved`."""
         if not label.startswith(RESERVED):
             raise ValueError("the label %r does not start with %r" % (label, RESERVED))
-        return await self._open(Channel(self, self._next_key(), label, opener=True))
+        return await self._open(kind(self, self._next_key(), label, opener=True, limit=outbox))
 
     def _next_key(self) -> str:
         return "%s%d" % ("d" if self.dialer else "l", next(self._numbers))
 
-    def _arrived(self, label: str) -> Arrived:
-        """The channels the peer opened with the reserved *label*, kept from the first one on."""
-        arrived = self._arrivals.get(label)
+    def _arrived(self, pattern: str) -> Arrived:
+        """The channels the peer opened with a reserved label of *pattern*, kept from the first one on."""
+        arrived = self._arrivals.get(pattern)
         if arrived is None:
-            arrived = self._arrivals[label] = Arrived(*anyio.create_memory_object_stream[AnyChannel](64))
+            arrived = self._arrivals[pattern] = Arrived(*anyio.create_memory_object_stream[AnyChannel](64))
             if self._failure is not None:
                 arrived.send.close()
         return arrived
 
-    async def accept_reserved(self, label: str) -> AnyChannel:
-        """The next channel the peer opened with the reserved *label*. For pywire's own patterns."""
+    async def accept_reserved(self, pattern: str) -> AnyChannel:
+        """The next channel the peer opened with a reserved label of *pattern*. For pywire's own patterns.
+
+        A label's pattern is its part before the first `/`: `~topic/sizes` is of `~topic`.
+        """
         try:
-            return await self._arrived(label).receive.receive()
+            return await self._arrived(pattern).receive.receive()
         except anyio.EndOfStream:
             self._check()
             raise
@@ -919,7 +922,8 @@ class Session:
             )
         channel._attach(lane, reader, wanted.get(attach.channel, 0))
         if fresh:
-            queue = self._arrived(attach.label).send if attach.label.startswith(RESERVED) else self._accept_send
+            reserved = attach.label.startswith(RESERVED)
+            queue = self._arrived(attach.label.partition("/")[0]).send if reserved else self._accept_send
             with contextlib.suppress(anyio.ClosedResourceError):
                 await queue.send(channel)
         await channel._pump(lane)
