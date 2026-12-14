@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+
 import anyio
 import pytest
 from test_rpc import close, leave_nothing_behind
@@ -74,6 +76,59 @@ async def test_a_slow_subscriber_is_cut_reads_what_it_has_and_rejoins_with_a_new
             assert slow.rejoins == 1
             await log.write(b"after")
             assert await slow.receive() == await fast.receive() == b"after"
+
+
+@pytest.mark.parametrize("seed", range(3))
+async def test_a_join_during_sends_gets_each_line_once_from_its_snapshot_or_its_messages(seed: int) -> None:
+    """Two writers, a slow reader that makes sends wait, and joins at random moments."""
+    chooser = random.Random(seed)
+    log = Log(cut_after=5)
+    views: list[list[bytes]] = []
+    with anyio.fail_after(20):
+        async with (
+            a_session_over("mux-inproc", Settings(outbox=3000)) as sessions,
+            Topics.running(sessions.listener, [log.topic]),
+            Topics.running(sessions.dialer) as topics,
+            topics.subscribe("log") as slow,
+        ):
+            async with anyio.create_task_group() as tasks:
+
+                async def read_slowly() -> None:
+                    while True:
+                        await slow.receive()
+                        await anyio.sleep(0.001)
+
+                async def write(tag: bytes) -> None:
+                    for number in range(200):
+                        await log.write(b"%s %d" % (tag, number))
+                        if chooser.random() < 0.2:
+                            await anyio.lowlevel.checkpoint()
+
+                async def join(delay: float) -> None:
+                    await anyio.sleep(delay)
+                    async with topics.subscribe("log") as subscription:
+                        joined = await subscription.receive()
+                        assert isinstance(joined, Joined)
+                        view = joined.snapshot.split(b"\n") if joined.snapshot else []
+                        while not view or view[-1] != b"end":
+                            received = await subscription.receive()
+                            assert not isinstance(received, Joined)
+                            view.append(received)
+                    views.append(view)
+
+                tasks.start_soon(read_slowly)
+                async with anyio.create_task_group() as joins:
+                    for _ in range(20):
+                        joins.start_soon(join, chooser.uniform(0, 0.2))
+                    async with anyio.create_task_group() as writers:
+                        writers.start_soon(write, b"a")
+                        writers.start_soon(write, b"b")
+                    await log.write(b"end")
+                tasks.cancel_scope.cancel()
+    assert log.topic.cuts == 0
+    assert len(views) == 20
+    for view in views:
+        assert view == log.lines
 
 
 async def test_a_lossy_subscriber_gets_the_newest_messages_and_counts_what_dropped(carrier: str) -> None:

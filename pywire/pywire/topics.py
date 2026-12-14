@@ -105,6 +105,10 @@ class Topic:
     *snapshot* builds what a joiner reads first, such as the log so far. A
     snapshot over a subscriber's message limit leaves that subscription
     waiting. An exception from *snapshot* ends `Topics.running`.
+
+    Change the state that *snapshot* reads, then call `send`, with no await
+    between. A joiner then gets each message once: in its snapshot if the
+    send began before the join, as a message if after.
     """
 
     kind = Kind.ORDERED
@@ -117,13 +121,21 @@ class Topic:
         """Subscribers cut for being slow."""
         self.subscribers = Subscribers[Channel]()
         self._sending = anyio.Lock()
+        self._begun = 0
+        """Sends begun: the number of the next one."""
+        self._joined_at: dict[int, int] = {}
+        """By subscriber `id`, the number of the first send it gets: the snapshot holds those before it."""
 
     async def send(self, payload: bytes) -> None:
         """To every subscriber. `ValueError`, and nothing sent, if a subscriber's session limits messages to less."""
+        number = self._begun
+        self._begun += 1
         async with self._sending:
             self.subscribers.check(len(payload))
             full: list[Channel] = []
             for subscriber in self.subscribers:
+                if self._joined_at.get(id(subscriber), 0) > number:
+                    continue
                 try:
                     if not subscriber._send_nowait(payload):
                         full.append(subscriber)
@@ -156,6 +168,9 @@ class Topic:
                 raise RuntimeError("a new channel's outbox is empty, so it has room")
         except ValueError:
             return
+        kept = {id(other) for other in self.subscribers}
+        self._joined_at = {ident: at for ident, at in self._joined_at.items() if ident in kept}
+        self._joined_at[id(subscriber)] = self._begun
         self.subscribers.add(subscriber)
 
 
