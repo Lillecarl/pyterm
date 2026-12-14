@@ -404,9 +404,12 @@ class ChannelBase:
         self._changed.fire()
 
     async def _room(self, size: int) -> None:
+        """Until the outbox has room for *size* bytes. `ClosedResourceError` if the channel ends meanwhile."""
         while not self.outbox.has_room(size):
             self.session._check()
             await self._changed.wait()
+            if self._ending:
+                raise anyio.ClosedResourceError
         self.session._check()
 
     async def _pump(self, lane: Lane) -> None:
@@ -467,6 +470,16 @@ class Channel(ChannelBase):
         await self._room(len(payload))
         self.outbox.push(Data(self.outbox.next_number, payload))
         self._changed.fire()
+
+    def _send_nowait(self, payload: bytes) -> bool:
+        """`send` if the outbox has room now. False, and nothing sent, if it has none."""
+        self._check_send(len(payload))
+        self.session._check()
+        if not self.outbox.has_room(len(payload)):
+            return False
+        self.outbox.push(Data(self.outbox.next_number, payload))
+        self._changed.fire()
+        return True
 
     async def receive(self) -> bytes:
         """The next message. `EndOfStream` once the peer's `End` arrived."""

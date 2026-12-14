@@ -8,11 +8,88 @@ from test_rpc import close, leave_nothing_behind
 from test_session import a_session_over
 
 from pywire.session import Settings, Update
-from pywire.topics import KeyedSubscription, KeyedTopic, Topics
+from pywire.topics import Joined, KeyedSubscription, KeyedTopic, Topic, Topics
 
 
 async def updates(subscription: KeyedSubscription, count: int) -> list[Update]:
     return [await subscription.receive() for _ in range(count)]
+
+
+class Log:
+    """A publisher's state: the lines so far, and the topic that sends each new one."""
+
+    def __init__(self, cut_after: float = 5.0) -> None:
+        self.lines: list[bytes] = []
+        self.topic = Topic("log", lambda: b"\n".join(self.lines), cut_after)
+
+    async def write(self, line: bytes) -> None:
+        self.lines.append(line)
+        await self.topic.send(line)
+
+
+async def test_an_ordered_subscriber_gets_the_snapshot_then_each_message_in_order(carrier: str) -> None:
+    log = Log()
+    await log.write(b"one")
+    await log.write(b"two")
+    with anyio.fail_after(10):
+        async with (
+            a_session_over(carrier) as sessions,
+            Topics.running(sessions.listener, [log.topic]),
+            Topics.running(sessions.dialer) as topics,
+        ):
+            async with topics.subscribe("log") as subscription:
+                assert await subscription.receive() == Joined(b"one\ntwo")
+                for number in range(20):
+                    await log.write(b"%d" % (number,))
+                assert [await subscription.receive() for _ in range(20)] == [b"%d" % (n,) for n in range(20)]
+            await leave_nothing_behind(sessions)
+            assert log.topic._subscribers == set()
+
+
+async def test_a_slow_subscriber_is_cut_reads_what_it_has_and_rejoins_with_a_new_snapshot() -> None:
+    """The fast subscriber gets every line while the slow one reads nothing, and a send waits one bound at most."""
+    log = Log(cut_after=0.2)
+    line = b"x" * 1000
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc", Settings(outbox=10_000)) as sessions,
+            Topics.running(sessions.listener, [log.topic]),
+            Topics.running(sessions.dialer) as topics,
+            topics.subscribe("log") as slow,
+            topics.subscribe("log") as fast,
+        ):
+            assert await slow.receive() == await fast.receive() == Joined(b"")
+            for number in range(100):
+                with anyio.fail_after(1):
+                    await log.write(b"%d %s" % (number, line))
+                assert await fast.receive() == b"%d %s" % (number, line)
+            assert log.topic.cuts == 1
+            assert fast.rejoins == 0
+            backlog: list[bytes] = []
+            while not isinstance(received := await slow.receive(), Joined):
+                backlog.append(received)
+            assert backlog == [b"%d %s" % (number, line) for number in range(len(backlog))]
+            assert len(backlog) < 100
+            assert received == Joined(b"\n".join(log.lines))
+            assert slow.rejoins == 1
+            await log.write(b"after")
+            assert await slow.receive() == await fast.receive() == b"after"
+
+
+async def test_an_ordered_message_over_a_subscriber_s_message_limit_fails_the_send_and_sends_nothing() -> None:
+    topic = Topic("log")
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc", Settings(message_limit=1000)) as sessions,
+            Topics.running(sessions.listener, [topic]),
+            Topics.running(sessions.dialer) as topics,
+            topics.subscribe("log") as subscription,
+        ):
+            assert await subscription.receive() == Joined(b"")
+            with pytest.raises(ValueError, match="over the peer's limit"):
+                await topic.send(b"x" * 2000)
+            await topic.send(b"small")
+            assert await subscription.receive() == b"small"
 
 
 async def test_a_keyed_subscriber_gets_every_value_then_each_change(carrier: str) -> None:
