@@ -238,6 +238,8 @@ async def test_a_call_whose_own_side_stops_calling_ends_unanswered() -> None:
                 await started.wait()
                 stop.set()
             assert [str(each) for each in ended] == ["parked: calls stopped here"]
+            # The session reads the stopped call's channel to its end, with no `Calls` left here.
+            await leave_nothing_behind(sessions)
 
 
 async def test_parked_calls_take_jobs_and_a_cancelled_one_takes_none() -> None:

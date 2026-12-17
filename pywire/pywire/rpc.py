@@ -129,10 +129,8 @@ class Calls:
             finally:
                 self._waiting.discard(waiting)
                 if channel is not None:
-                    channel.close()
-                    # Once `running` ended its tasks are gone: the session forgets the channel when it ends.
-                    if not self._stopped:
-                        self._tasks.start_soon(_drain, channel)
+                    # `running` may have ended, and its tasks with it: the session reads the channel to its end.
+                    self.session.abandon(channel)
         if answer is None:
             raise CallUnanswered(method, "calls stopped here")
         if isinstance(answer, Failed):
@@ -189,10 +187,3 @@ async def _watch(channel: Channel, handling: anyio.CancelScope) -> None:
         while True:
             await channel.receive()
     handling.cancel()
-
-
-async def _drain(channel: Channel) -> None:
-    """Read *channel* to the peer's `End`, so the session can forget it."""
-    with contextlib.suppress(SessionLost, anyio.EndOfStream):
-        while True:
-            await channel.receive()

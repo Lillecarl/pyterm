@@ -796,6 +796,27 @@ class Session:
         """The linger the peer's last `Hello` named."""
         self.replaces: str | None = None
         """In a dialer: the session it gave up on, which its `Hello` names."""
+        self._abandoned: set[AnyChannel] = set()
+        """Channels nobody reads any more, which the session reads to the peer's `End` (`abandon`)."""
+
+    def abandon(self, channel: AnyChannel) -> None:
+        """Close *channel*, and read it to the peer's `End` here, for whoever stopped reading it.
+
+        The session forgets a channel only once both `End`s went through, so
+        one whose reader is gone, such as a call whose `Calls.running` ended,
+        would stay. What arrives meanwhile is dropped. A reader dies with its
+        carrier, so each new carrier starts one again.
+        """
+        channel.close()
+        self._abandoned.add(channel)
+        if self._run_tasks is not None:
+            self._run_tasks.start_soon(self._read_abandoned, channel)
+
+    async def _read_abandoned(self, channel: AnyChannel) -> None:
+        with contextlib.suppress(SessionLost, anyio.EndOfStream):
+            while True:
+                await channel._next()
+        self._abandoned.discard(channel)
 
     @property
     def linger(self) -> float:
@@ -1086,6 +1107,8 @@ class Session:
                             tasks.start_soon(
                                 self._guarded, self._attach_opened, carrier, channel, wanted.get(channel.key, 0)
                             )
+                    for channel in list(self._abandoned):
+                        tasks.start_soon(self._read_abandoned, channel)
                     self._changed.fire()
         finally:
             with anyio.CancelScope(shield=True):
