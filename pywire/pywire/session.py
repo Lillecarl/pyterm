@@ -1110,7 +1110,10 @@ class Session:
                 *(Ack(key, wanted) for key, wanted in acks.items()),
                 *(Forgot(key) for key in forgot),
             ] or [Ping()]
-            await control.send(b"".join(frame(_encode(message)) for message in messages))
+            encoded = b"".join(frame(_encode(message)) for message in messages)
+            # Without the checkpoint an ack joins the reply its message caused, in one write to the link.
+            if not control.send_nowait(encoded):
+                await control.send(encoded)
 
     async def _accept_lanes(self, carrier: Carrier, wanted: dict[str, int]) -> None:
         async with anyio.create_task_group() as tasks:
