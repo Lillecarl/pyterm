@@ -205,6 +205,8 @@ async def test_a_server_that_stops_answering_ends_a_running_call_unanswered() ->
                     callers.start_soon(caller)
                     await started.wait()
                     stop.set()
+            # The session reads each answer's channel to its end, with no `Calls` left there.
+            await leave_nothing_behind(sessions)
 
 
 async def test_a_call_whose_own_side_stops_calling_ends_unanswered() -> None:

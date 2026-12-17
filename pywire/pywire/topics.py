@@ -389,8 +389,8 @@ class Topics:
             self._leave(channel)
 
     def _leave(self, channel: AnyChannel) -> None:
-        channel.close()
-        self._tasks.start_soon(_drain, channel)
+        # `running` may have ended, and its tasks with it: the session reads the channel to its end.
+        self.session.abandon(channel)
 
     async def _serve(self) -> None:
         with contextlib.suppress(SessionLost, anyio.EndOfStream):
@@ -410,7 +410,8 @@ class Topics:
         finally:
             if topic is not None:
                 topic.subscribers.cut(channel)
-            channel.close()
+            # Cancelled with `running`, the drain above stops short: the session reads on.
+            self.session.abandon(channel)
 
 
 async def _drain(channel: AnyChannel) -> None:

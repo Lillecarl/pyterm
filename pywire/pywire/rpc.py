@@ -165,7 +165,8 @@ class Calls:
                             encoded = _encode(Failed(Failure.RAISED, too_big))
                         await channel.send(encoded)
             finally:
-                channel.close()
+                # `running` may be ending, and `_watch` with it: the session reads the caller's `End`.
+                self.session.abandon(channel)
 
     async def _run(self, encoded: bytes) -> Answer:
         try:
