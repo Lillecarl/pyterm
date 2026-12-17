@@ -392,12 +392,12 @@ async def test_an_ordered_subscription_rejoins_the_successors_topic() -> None:
     with anyio.fail_after(10):
         async with a_succession() as (succession, dialer), Topics.running(dialer) as topics:
             listener = await succession.server.accept()
-            async with Topics.running(listener, [Topic("t", lambda: b"before")]):
+            async with Topics.running(listener, [Topic("t", lambda: [b"before"])]):
                 async with topics.subscribe("t") as subscription:
-                    assert await subscription.receive() == Joined(b"before")
+                    assert await subscription.receive() == Joined((b"before",))
                     listener = (await succession.hand_over()).sessions[dialer.ident]
-                    async with Topics.running(listener, [Topic("t", lambda: b"after")]):
-                        assert await subscription.receive() == Joined(b"after")
+                    async with Topics.running(listener, [Topic("t", lambda: [b"after"])]):
+                        assert await subscription.receive() == Joined((b"after",))
                         assert subscription.rejoins == 1
 
 

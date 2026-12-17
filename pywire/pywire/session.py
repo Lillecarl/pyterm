@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import secrets
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -643,6 +643,19 @@ class Channel(ChannelBase):
         self.outbox.push(Data(self.outbox.next_number, payload))
         self._queued()
         return True
+
+    def _send_past_room(self, payloads: Iterable[bytes]) -> None:
+        """Each of *payloads* now, whether or not the outbox has room: for what enters in one step, as a topic's snapshot.
+
+        `ValueError`, and nothing sent, if one is over the peer's message limit.
+        """
+        payloads = list(payloads)
+        for payload in payloads:
+            self._check_send(len(payload))
+        self.session._check()
+        for payload in payloads:
+            self.outbox.push(Data(self.outbox.next_number, payload))
+            self._queued()
 
     async def receive(self) -> bytes:
         """The next message. `EndOfStream` once the peer's `End` arrived."""

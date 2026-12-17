@@ -10,7 +10,7 @@ from test_rpc import close, leave_nothing_behind
 from test_session import a_session_over
 
 from pywire.session import Settings, Update
-from pywire.topics import Joined, KeyedSubscription, KeyedTopic, LossyTopic, Topic, Topics
+from pywire.topics import Joined, JoinRefused, KeyedSubscription, KeyedTopic, LossyTopic, Topic, Topics
 
 
 async def updates(subscription: KeyedSubscription, count: int) -> list[Update]:
@@ -22,7 +22,7 @@ class Log:
 
     def __init__(self, cut_after: float = 5.0) -> None:
         self.lines: list[bytes] = []
-        self.topic = Topic("log", lambda: b"\n".join(self.lines), cut_after)
+        self.topic = Topic("log", lambda: list(self.lines), cut_after)
 
     async def write(self, line: bytes) -> None:
         self.lines.append(line)
@@ -40,7 +40,7 @@ async def test_an_ordered_subscriber_gets_the_snapshot_then_each_message_in_orde
             Topics.running(sessions.dialer) as topics,
         ):
             async with topics.subscribe("log") as subscription:
-                assert await subscription.receive() == Joined(b"one\ntwo")
+                assert await subscription.receive() == Joined((b"one", b"two"))
                 for number in range(20):
                     await log.write(b"%d" % (number,))
                 assert [await subscription.receive() for _ in range(20)] == [b"%d" % (n,) for n in range(20)]
@@ -60,7 +60,7 @@ async def test_a_slow_subscriber_is_cut_reads_what_it_has_and_rejoins_with_a_new
             topics.subscribe("log") as slow,
             topics.subscribe("log") as fast,
         ):
-            assert await slow.receive() == await fast.receive() == Joined(b"")
+            assert await slow.receive() == await fast.receive() == Joined(())
             for number in range(100):
                 with anyio.fail_after(1):
                     await log.write(b"%d %s" % (number, line))
@@ -72,7 +72,7 @@ async def test_a_slow_subscriber_is_cut_reads_what_it_has_and_rejoins_with_a_new
                 backlog.append(received)
             assert backlog == [b"%d %s" % (number, line) for number in range(len(backlog))]
             assert len(backlog) < 100
-            assert received == Joined(b"\n".join(log.lines))
+            assert received == Joined(tuple(log.lines))
             assert slow.rejoins == 1
             await log.write(b"after")
             assert await slow.receive() == await fast.receive() == b"after"
@@ -109,7 +109,7 @@ async def test_a_join_during_sends_gets_each_line_once_from_its_snapshot_or_its_
                     async with topics.subscribe("log") as subscription:
                         joined = await subscription.receive()
                         assert isinstance(joined, Joined)
-                        view = joined.snapshot.split(b"\n") if joined.snapshot else []
+                        view = list(joined.parts)
                         while not view or view[-1] != b"end":
                             received = await subscription.receive()
                             assert not isinstance(received, Joined)
@@ -166,11 +166,46 @@ async def test_an_ordered_message_over_a_subscriber_s_message_limit_fails_the_se
             Topics.running(sessions.dialer) as topics,
             topics.subscribe("log") as subscription,
         ):
-            assert await subscription.receive() == Joined(b"")
+            assert await subscription.receive() == Joined(())
             with pytest.raises(ValueError, match="over the peer's limit"):
                 await topic.send(b"x" * 2000)
             await topic.send(b"small")
             assert await subscription.receive() == b"small"
+
+
+async def test_a_snapshot_part_over_the_subscriber_s_message_limit_refuses_the_join() -> None:
+    topic = Topic("log", lambda: [b"fits", b"x" * 2000])
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc", Settings(message_limit=1000)) as sessions,
+            Topics.running(sessions.listener, [topic]),
+            Topics.running(sessions.dialer) as topics,
+            topics.subscribe("log") as subscription,
+        ):
+            with pytest.raises(JoinRefused, match="over the peer's limit"):
+                await subscription.receive()
+            assert topic.refused == 1
+            assert not topic.subscribers
+
+
+async def test_a_snapshot_larger_than_the_outbox_arrives_whole_and_the_live_messages_follow() -> None:
+    """The snapshot enters the outbox past its room; the subscriber reads it at its own pace and is not cut."""
+    parts = [b"%d " % (number,) + b"x" * 1000 for number in range(200)]
+    topic = Topic("log", lambda: parts, cut_after=0.5)
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc", Settings(outbox=10_000)) as sessions,
+            Topics.running(sessions.listener, [topic]),
+            Topics.running(sessions.dialer) as topics,
+            topics.subscribe("log") as subscription,
+        ):
+            await topic.subscribers.wait(1)
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(topic.send, b"live")
+                assert await subscription.receive() == Joined(tuple(parts))
+                assert await subscription.receive() == b"live"
+            assert topic.cuts == 0
+            assert subscription.rejoins == 0
 
 
 async def test_a_subscriber_that_reads_slowly_but_steadily_is_not_cut() -> None:
@@ -185,7 +220,7 @@ async def test_a_subscriber_that_reads_slowly_but_steadily_is_not_cut() -> None:
             Topics.running(sessions.dialer) as topics,
             topics.subscribe("log") as subscription,
         ):
-            assert await subscription.receive() == Joined(b"")
+            assert await subscription.receive() == Joined(())
             for line in lines:
                 await topic.send(line)
             async with anyio.create_task_group() as tasks:

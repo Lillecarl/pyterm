@@ -22,6 +22,7 @@ from typing import NamedTuple
 
 import anyio
 import anyio.abc
+import msgspec
 
 from pywire.session import (
     RESERVED,
@@ -89,9 +90,24 @@ class Subscribers[C: Channel | KeyedChannel]:
 
 
 class Joined(NamedTuple):
-    """What an ordered subscription reads first, and again after each rejoin: the publisher's snapshot."""
+    """What an ordered subscription reads first, and again after each rejoin: the publisher's snapshot, in its parts."""
 
-    snapshot: bytes
+    parts: tuple[bytes, ...]
+
+
+class JoinRefused(Exception):
+    """The publisher's snapshot has a part over this side's message limit, so the subscription cannot start."""
+
+
+class Snapshot(msgspec.Struct, frozen=True, tag="snapshot"):
+    """The first message of an ordered subscription: *parts* messages of the snapshot follow, then the live ones."""
+
+    parts: int
+    refused: str | None = None
+
+
+_encode = msgspec.msgpack.Encoder().encode
+_snapshot = msgspec.msgpack.Decoder(Snapshot)
 
 
 class Topic:
@@ -102,9 +118,11 @@ class Topic:
     then rejoins and gets a new snapshot. A subscriber that reads slowly but
     steadily is kept, and holds up the sends that wait for it.
 
-    *snapshot* builds what a joiner reads first, such as the log so far. A
-    snapshot over a subscriber's message limit leaves that subscription
-    waiting. An exception from *snapshot* ends `Topics.running`.
+    *snapshot* builds what a joiner reads first, such as the log so far, in
+    parts of the publisher's choosing. Each part is one message, so each must
+    fit the subscriber's message limit; one over it refuses the join, and the
+    subscriber gets `JoinRefused`. The snapshot enters the subscriber's outbox
+    at once, past its room. An exception from *snapshot* ends `Topics.running`.
 
     Change the state that *snapshot* reads, then call `send`, with no await
     between. A joiner then gets each message once: in its snapshot if the
@@ -113,12 +131,14 @@ class Topic:
 
     kind = Kind.ORDERED
 
-    def __init__(self, name: str, snapshot: Callable[[], bytes] = lambda: b"", cut_after: float = 5.0) -> None:
+    def __init__(self, name: str, snapshot: Callable[[], Iterable[bytes]] = tuple, cut_after: float = 5.0) -> None:
         self.name = name
         self.snapshot = snapshot
         self.cut_after = cut_after
         self.cuts = 0
         """Subscribers cut for reading nothing for *cut_after*."""
+        self.refused = 0
+        """Joins refused for a snapshot part over the subscriber's message limit."""
         self.subscribers = Subscribers[Channel]()
         self._sending = anyio.Lock()
         self._begun = 0
@@ -167,11 +187,14 @@ class Topic:
         """Give *subscriber* the snapshot, and each message after. No await, so no send falls between."""
         if not isinstance(subscriber, Channel):
             return
-        snapshot = self.snapshot()
+        parts = list(self.snapshot())
         try:
-            if not subscriber.send_nowait(snapshot):
-                raise RuntimeError("a new channel's outbox is empty, so it has room")
-        except ValueError:
+            subscriber._send_past_room([_encode(Snapshot(len(parts))), *parts])
+        except ValueError as error:
+            self.refused += 1
+            with contextlib.suppress(*GONE, ValueError):
+                subscriber._send_past_room([_encode(Snapshot(0, str(error)))])
+            subscriber.close()
             return
         kept = {id(other) for other in self.subscribers}
         self._joined_at = {ident: at for ident, at in self._joined_at.items() if ident in kept}
@@ -281,19 +304,26 @@ class Subscription:
         """Times the publisher cut this subscription and it joined again."""
 
     async def receive(self) -> Joined | bytes:
+        """The next message, or `Joined` first and after each rejoin. `JoinRefused` if the snapshot cannot come."""
         while True:
             try:
-                received = await self._channel.receive()
+                if self._joined:
+                    return await self._channel.receive()
+                joined = await self._join()
             except anyio.EndOfStream:
                 self._topics._leave(self._channel)
                 self._channel = await self._topics.session.open_reserved(label(self._name))
                 self._joined = False
                 self.rejoins += 1
                 continue
-            if self._joined:
-                return received
             self._joined = True
-            return Joined(received)
+            return joined
+
+    async def _join(self) -> Joined:
+        header = _snapshot.decode(await self._channel.receive())
+        if header.refused is not None:
+            raise JoinRefused(header.refused)
+        return Joined(tuple([await self._channel.receive() for _ in range(header.parts)]))
 
     def __aiter__(self) -> AsyncIterator[Joined | bytes]:
         return self._messages()
