@@ -11,7 +11,8 @@ On each carrier the dialer first opens a control lane and sends `Hello`; the
 listener answers with its own. Acks travel on the control lane, never behind
 data a peer is not reading. So do `Forgot` for a channel done with, `Took`
 for a lane the peer opened and this side took, `Ping`
-when a heartbeat passed with nothing else to say, and the dialer's `Bye`.
+when a heartbeat passed with nothing else to say, the dialer's `Bye`, and
+the listener's `Away` before a handover.
 
 Each channel has a lane of its own, which starts with `Attach` and then
 carries numbered `Data`, or `Put` on a keyed channel, and one `End`. Only the side that opened a channel
@@ -110,6 +111,12 @@ class Bye(msgspec.Struct, frozen=True, tag="bye"):
     """The dialer closed the session: the listener need not wait for it to come back."""
 
 
+class Away(msgspec.Struct, frozen=True, tag="away"):
+    """The listener hands the session to a successor: the dialer waits for its next carrier this long, past its linger."""
+
+    seconds: float
+
+
 class Kind(StrEnum):
     """What a channel does when its peer is slow. Both directions of a channel share it."""
 
@@ -193,7 +200,7 @@ class Handover(msgspec.Struct, frozen=True):
     sessions: list[FrozenSession]
 
 
-type ControlMessage = Hello | Ack | Forgot | Took | Ping | Bye
+type ControlMessage = Hello | Ack | Forgot | Took | Ping | Bye | Away
 type LaneMessage = Attach | Data | Put | End
 
 _encode = msgspec.msgpack.Encoder().encode
@@ -255,6 +262,11 @@ class Settings:
     started: over pymux, a keystroke reaches its pane about 0.15 ms later.
     The cost of waiting: the sender's outbox, and `Channel.delivered`, learn
     of what was read up to this much later.
+    """
+    handover_wait: float = 60.0
+    """Seconds `SessionServer.announce_handover` asks each dialer to wait for the successor, past its linger.
+
+    A successor can take long to start: a new build on a cold store or a loaded machine.
     """
     heartbeat: float = 5.0
     """Seconds of silence on the control lane after which a side sends `Ping`."""
@@ -798,6 +810,11 @@ class Session:
         """In a dialer: the session it gave up on, which its `Hello` names."""
         self._abandoned: set[AnyChannel] = set()
         """Channels nobody reads any more, which the session reads to the peer's `End` (`abandon`)."""
+        self._away: float | None = None
+        """In a listener: the `Away` the control writer sends next, and `_away_written` is set once it did."""
+        self._away_written = anyio.Event()
+        self._away_until: float | None = None
+        """In a dialer: until when an `Away` said to wait for the next carrier, past the linger."""
 
     def abandon(self, channel: AnyChannel) -> None:
         """Close *channel*, and read it to the peer's `End` here, for whoever stopped reading it.
@@ -1007,7 +1024,10 @@ class Session:
         self._acks_due.fire()
 
     def _only_acks_wait(self) -> bool:
-        return not (self._forgot or self._took or self._closing) and self._unacked < self.settings.outbox // 4
+        return (
+            not (self._forgot or self._took or self._closing or self._away is not None)
+            and self._unacked < self.settings.outbox // 4
+        )
 
     def _wanted(self) -> dict[str, int]:
         return {key: channel.wanted for key, channel in self.channels.items()}
@@ -1049,6 +1069,7 @@ class Session:
                         self._fail(SessionLost("the listener forgot the session"))
                         return
                     delay = self.settings.redial_delay
+                    self._away_until = None
                     try:
                         await self._run(carrier, control, reader, answer)
                     finally:
@@ -1061,8 +1082,10 @@ class Session:
                 self.last_failure = group.exceptions[0]
             if self._failure is not None:
                 return
-            if anyio.current_time() - alone_since > self.settings.linger:
-                self._fail(SessionLost("no carrier for %.0f seconds: %s" % (self.settings.linger, self.last_failure)))
+            now = anyio.current_time()
+            if now - alone_since > self.settings.linger and (self._away_until is None or now > self._away_until):
+                waited = now - alone_since
+                self._fail(SessionLost("no carrier for %.0f seconds: %s" % (waited, self.last_failure)))
                 return
             await anyio.sleep(delay)
             delay = min(delay * 2, self.settings.redial_delay_max)
@@ -1131,6 +1154,10 @@ class Session:
                 if isinstance(message, Bye):
                     self._fail(SessionLost("the dialer closed the session"))
                     continue
+                if isinstance(message, Away):
+                    if self.dialer:
+                        self._away_until = anyio.current_time() + message.seconds
+                    continue
                 if isinstance(message, Forgot):
                     self._finished.discard(message.channel)
                     self._changed.fire()
@@ -1155,7 +1182,9 @@ class Session:
         self._acks.update(self._wanted())
         while True:
             with anyio.move_on_after(self.settings.heartbeat):
-                while not self._acks and not self._forgot and not self._took and not self._closing:
+                while (
+                    not self._acks and not self._forgot and not self._took and not self._closing and self._away is None
+                ):
                     await self._acks_due.wait()
             if self._acks and self._only_acks_wait():
                 with anyio.move_on_after(self.settings.ack_delay):
@@ -1168,15 +1197,19 @@ class Session:
             self._unacked = 0
             forgot, self._forgot = self._forgot, []
             took, self._took = self._took, []
+            away, self._away = self._away, None
             messages: list[ControlMessage] = [
                 *(Took(key) for key in took),
                 *(Ack(key, wanted) for key, wanted in acks.items()),
                 *(Forgot(key) for key in forgot),
+                *([Away(away)] if away is not None else []),
             ] or [Ping()]
             encoded = b"".join(frame(_encode(message)) for message in messages)
             # Without the checkpoint an ack joins the reply its message caused, in one write to the link.
             if not control.send_nowait(encoded):
                 await control.send(encoded)
+            if away is not None:
+                self._away_written.set()
 
     async def _accept_lanes(self, carrier: Carrier, wanted: dict[str, int]) -> None:
         async with anyio.create_task_group() as tasks:
@@ -1315,6 +1348,21 @@ class SessionServer:
         session.accepted = True
         return session
 
+    async def announce_handover(self) -> None:
+        """Ask each dialer to wait `Settings.handover_wait` for its next carrier, past its linger: call it before `hand_over`.
+
+        It returns once each session with a carrier wrote the `Away` to it, so
+        bound it yourself: a carrier can be too slow to take it. A dialer
+        without a carrier now hears nothing, and waits only its linger.
+        """
+        async with anyio.create_task_group() as tasks:
+            for session in self.sessions.values():
+                if session.failure is None and session._carrier is not None:
+                    session._away_written = anyio.Event()
+                    session._away = self.settings.handover_wait
+                    session._acks_due.fire()
+                    tasks.start_soon(session._away_written.wait)
+
     def hand_over(self) -> bytes:
         """Serve no more, and say what a successor needs to serve every session on: give it to `running`.
 
@@ -1346,7 +1394,8 @@ class SessionServer:
     def _thaw(self, handover: Handover) -> None:
         for frozen in handover.sessions:
             session = self.sessions[frozen.ident] = Session._thaw(frozen, self.settings)
-            self._tasks.start_soon(self._expire, session)
+            # Its dialer may have heard `Away`, and waits that long for this server to start.
+            self._tasks.start_soon(self._expire, session, max(session.linger, self.settings.handover_wait))
             self._tasks.start_soon(session._offer_unaccepted)
             for channel in session.channels.values():
                 # A pattern's state stayed with the predecessor: a call's request, say, is read and gone.
@@ -1398,11 +1447,12 @@ class SessionServer:
                 if not self._closed:
                     self._tasks.start_soon(self._expire, session)
 
-    async def _expire(self, session: Session) -> None:
-        """Forget *session* once it failed; fail it if no carrier brings its dialer back within the linger."""
-        with anyio.move_on_after(session.linger) as waited:
+    async def _expire(self, session: Session, linger: float | None = None) -> None:
+        """Forget *session* once it failed; fail it if no carrier brings its dialer back within *linger*, its own by default."""
+        linger = session.linger if linger is None else linger
+        with anyio.move_on_after(linger) as waited:
             await session._wait_for_return()
         if waited.cancelled_caught:
-            session._fail(SessionLost("the dialer stayed away for %g seconds" % (session.linger,)))
+            session._fail(SessionLost("the dialer stayed away for %g seconds" % (linger,)))
         if session.failure is not None and self.sessions.get(session.ident) is session:
             del self.sessions[session.ident]

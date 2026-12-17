@@ -328,12 +328,38 @@ async def test_a_server_that_handed_over_answers_no_dialer() -> None:
             assert await ordered(server.sessions[dialer.ident].channels[far.key]).receive() == b"x"
 
 
+#: A dialer that gives up soon, and a successor that starts later than that.
+SHORT = Settings(linger=0.3, hello_timeout=0.2, handover_wait=5.0)
+SLOW_START = 1.0
+
+
+@pytest.mark.parametrize("announced", [True, False])
+async def test_a_dialer_told_of_a_handover_waits_past_its_linger_for_a_slow_successor(announced: bool) -> None:
+    """With `announce_handover` the session waits for the successor; without it, the dialer's linger ends it."""
+    with anyio.fail_after(10):
+        async with a_succession(SHORT) as (succession, dialer):
+            near = await dialer.open("c")
+            listener = await succession.server.accept()
+            far = ordered(await listener.accept())
+            if announced:
+                await succession.server.announce_handover()
+            handover = succession.server.hand_over()
+            await anyio.sleep(SLOW_START)
+            if not announced:
+                assert isinstance(dialer.failure, SessionLost)
+                return
+            assert dialer.failure is None
+            server = await succession.start(handover)
+            await near.send(b"x")
+            assert await ordered(server.sessions[dialer.ident].channels[far.key]).receive() == b"x"
+
+
 async def test_a_handed_over_session_whose_dialer_stays_away_expires() -> None:
     with anyio.fail_after(10):
         async with a_succession() as (succession, dialer):
             await succession.server.accept()
             handover = succession.server.hand_over()
-        async with SessionServer.running(Settings(linger=0.2), handover) as server:
+        async with SessionServer.running(Settings(linger=0.2, handover_wait=0.2), handover) as server:
             session = server.sessions[dialer.ident]
             with pytest.raises(SessionLost, match="stayed away"):
                 await session.accept()
