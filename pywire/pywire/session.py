@@ -772,17 +772,26 @@ class Session:
         redial: Redial,
         settings: Settings | None = None,
     ) -> AsyncIterator[Session]:
-        """A session over whatever *redial* gives for its id, again after each loss, for the life of the block."""
+        """A session over whatever *redial* gives for its id, again after each loss, for the life of the block.
+
+        An error in the block comes out of it bare, not in an `ExceptionGroup`.
+        """
         session = cls(secrets.token_hex(16), dialer=True, settings=settings or Settings())
+        raised: Exception | None = None
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(session._dial, redial)
             try:
                 yield session
+            except Exception as error:
+                # Out of the task group first, which would wrap it. `_dial` raises nothing of its own.
+                raised = error
             finally:
                 with anyio.CancelScope(shield=True), anyio.move_on_after(BYE_TIMEOUT):
                     await session._say_bye()
                 session._fail(SessionLost("the session closed"))
                 tasks.cancel_scope.cancel()
+        if raised is not None:
+            raise raised
 
     @property
     def failure(self) -> SessionLost | None:

@@ -401,6 +401,15 @@ async def _collect(channel: Channel, into: list[bytes]) -> None:
     into.extend(await read_all(channel))
 
 
+async def test_an_error_in_the_dialing_block_comes_out_bare() -> None:
+    with anyio.fail_after(2):
+        async with SessionServer.running() as server, anyio.create_task_group() as tasks:
+            with pytest.raises(LookupError, match="the block's own"):
+                async with Session.dialing(inproc_redial(server, tasks, [])):
+                    raise LookupError("the block's own")
+            tasks.cancel_scope.cancel()
+
+
 async def test_a_redial_that_raises_session_lost_ends_the_session_at_once() -> None:
     links: list[Faults] = []
     with anyio.fail_after(2):
