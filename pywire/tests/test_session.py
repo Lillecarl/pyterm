@@ -401,6 +401,28 @@ async def _collect(channel: Channel, into: list[bytes]) -> None:
     into.extend(await read_all(channel))
 
 
+async def test_a_redial_that_raises_session_lost_ends_the_session_at_once() -> None:
+    links: list[Faults] = []
+    with anyio.fail_after(2):
+        async with SessionServer.running() as server, anyio.create_task_group() as tasks:
+            first = inproc_redial(server, tasks, links)
+
+            @asynccontextmanager
+            async def once(session: str) -> AsyncIterator[Carrier]:
+                if links:
+                    raise SessionLost("nobody listens there now")
+                async with first(session) as carrier:
+                    yield carrier
+
+            async with Session.dialing(once) as dialer:
+                near = await dialer.open("c")
+                await near.send(b"x")
+                links[-1].cut()
+                with pytest.raises(SessionLost, match="nobody listens"):
+                    await near.receive()
+            tasks.cancel_scope.cancel()
+
+
 async def test_the_listener_waits_out_the_dialers_shorter_linger() -> None:
     """A dialer that names a linger of 0.2 s is forgotten after it, though the listener's own is 30 s."""
     links: list[Faults] = []

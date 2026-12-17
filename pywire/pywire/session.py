@@ -51,7 +51,12 @@ CONTROL = RESERVED + "control"
 """The label of a carrier's control lane."""
 
 Redial = Callable[[str], AbstractAsyncContextManager[Carrier]]
-"""Opens one carrier for the session named by its argument. See `affinity`."""
+"""Opens one carrier for the session named by its argument. See `affinity`.
+
+Any error it raises is one failed attempt, and the session tries again,
+except `SessionLost`: that says the peer is gone for good, and the session
+ends with it at once.
+"""
 
 
 def affinity(session: str) -> Headers:
@@ -960,9 +965,14 @@ class Session:
                         await self._run(carrier, control, reader, answer)
                     finally:
                         alone_since = anyio.current_time()
+            except* SessionLost as group:
+                # The redial factory knows the peer is gone for good: no attempt can bring it back.
+                self._fail(group.exceptions[0])
             except* Exception as group:
-                # Whatever the redial factory raises is one failed attempt, kept for the report.
+                # Whatever else the redial factory raises is one failed attempt, kept for the report.
                 self.last_failure = group.exceptions[0]
+            if self._failure is not None:
+                return
             if anyio.current_time() - alone_since > self.settings.linger:
                 self._fail(SessionLost("no carrier for %.0f seconds: %s" % (self.settings.linger, self.last_failure)))
                 return
