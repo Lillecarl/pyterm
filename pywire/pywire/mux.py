@@ -283,6 +283,10 @@ class Mux:
         self._flushed = Signal()
         self._writing = True
         """The writer task runs. Once it ends, nothing drains."""
+        self._unreturned = 0
+        """Connection window the peer's DATA used that this side has not given back."""
+        self._read_out = b""
+        """What `h2` queued while it read, such as a SETTINGS or PING ack: the writer sends it first."""
         self._room = Signal()
         """Fires when the peer may take another stream: one closed, or its limit rose."""
         self._accept_send, self._accept_receive = anyio.create_memory_object_stream[MuxStream](settings.pending_opens)
@@ -330,7 +334,7 @@ class Mux:
                         with contextlib.suppress(h2.exceptions.ProtocolError):
                             mux._h2.close_connection()
                         with contextlib.suppress(*LINK_ERRORS), anyio.move_on_after(mux.settings.linger):
-                            await link.send(mux._h2.data_to_send())
+                            await link.send(mux._read_out + mux._h2.data_to_send())
                     mux._fail(anyio.ClosedResourceError("the mux closed"))
                     tasks.cancel_scope.cancel()
                     await link.aclose()
@@ -482,8 +486,9 @@ class Mux:
     async def _write(self) -> None:
         try:
             while self._failure is None:
+                out, self._read_out = self._read_out, b""
                 self._serialize()
-                out = self._h2.data_to_send()
+                out += self._h2.data_to_send()
                 if not out:
                     self._idle = True
                     self._flushed.fire()
@@ -501,9 +506,14 @@ class Mux:
     async def _read(self) -> None:
         try:
             while self._failure is None:
+                opened = False
                 for event in self._h2.receive_data(await self._link.receive()):
                     self._dispatch(event)
-                self._wake()
+                    opened = opened or isinstance(event, (h2.events.WindowUpdated, h2.events.RemoteSettingsChanged))
+                if out := self._h2.data_to_send():
+                    self._read_out += out
+                if out or (opened and self._sending):
+                    self._wake()
         except (*LINK_ERRORS, h2.exceptions.ProtocolError) as exc:
             self._fail(exc)
         # The peer learns of a failure only when the link goes.
@@ -523,8 +533,12 @@ class Mux:
             ):
                 self._status(ident, dict(headers or []))
             case h2.events.DataReceived(stream_id=ident, data=data, flow_controlled_length=length):
-                if length:
-                    self._h2.increment_flow_control_window(length)
+                # Given back in halves of the window, as a stream's is: a WINDOW_UPDATE per DATA frame
+                # cost a frame, and a writer's turn, for every message read.
+                self._unreturned += length
+                if self._unreturned >= MAX_WINDOW // 2:
+                    self._h2.increment_flow_control_window(self._unreturned)
+                    self._unreturned = 0
                 if (stream := self._streams.get(ident)) is not None:
                     stream._arrived(data)
             case h2.events.StreamEnded(stream_id=ident):

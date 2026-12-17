@@ -49,6 +49,22 @@ async def test_a_close_after_both_eofs_delivers_what_was_queued(link: str) -> No
             assert got == words
 
 
+async def test_the_connection_window_comes_back_past_its_size(link: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Given back in halves: with a connection window of two default ones, a megabyte needs it back many times."""
+    monkeypatch.setattr(mux, "MAX_WINDOW", 2 * mux.DEFAULT_WINDOW)
+    data = os.urandom(1 << 20)
+    with anyio.fail_after(5):
+        async with a_mux_pair(link) as pair:
+            near = await pair.dialer.open("much")
+            far = await pair.listener.accept()
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(near.send, data)
+                got = bytearray()
+                while len(got) < len(data):
+                    got += await far.receive()
+            assert got == data
+
+
 class _HeldGoodbye(anyio.abc.ByteStream):
     """A link that holds the mux's goodbye back until a lane has closed."""
 
