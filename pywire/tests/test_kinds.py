@@ -54,6 +54,23 @@ async def test_a_keyed_channel_delivers_the_newest_value_of_each_key(carrier: st
             await sessions.listener.wait_idle()
 
 
+async def test_a_keyed_channel_carries_puts_both_ways(carrier: str) -> None:
+    """The end that accepted puts too, and each end receives the other's values."""
+    with anyio.fail_after(10):
+        async with a_session_over(carrier) as sessions:
+            near = await sessions.dialer.open_keyed("tree")
+            await near.put("tree", b"one")
+            far = await sessions.listener.accept()
+            assert isinstance(far, KeyedChannel)
+            assert await far.receive() == Update("tree", b"one")
+            await far.put("sizes", b"two")
+            assert await near.receive() == Update("sizes", b"two")
+            await near.aclose()
+            await far.aclose()
+            assert await read_updates(far) == []
+            assert await read_updates(near) == []
+
+
 @pytest.mark.parametrize("seed", range(3))
 async def test_a_keyed_channel_ends_on_the_newest_values_across_cuts(seed: int) -> None:
     chooser = random.Random(seed)
