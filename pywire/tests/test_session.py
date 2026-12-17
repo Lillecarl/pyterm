@@ -372,6 +372,33 @@ async def test_a_session_whose_dialer_vanishes_expires() -> None:
             tasks.cancel_scope.cancel()
 
 
+async def test_the_listener_waits_out_the_dialers_shorter_linger() -> None:
+    """A dialer that names a linger of 0.2 s is forgotten after it, though the listener's own is 30 s."""
+    links: list[Faults] = []
+    with anyio.fail_after(3):
+        async with SessionServer.running(Settings(linger=30.0)) as server, anyio.create_task_group() as tasks:
+            first = inproc_redial(server, tasks, links)
+
+            @asynccontextmanager
+            async def once(session: str) -> AsyncIterator[Carrier]:
+                if links:
+                    raise OSError("the dialer is gone")
+                async with first(session) as carrier:
+                    yield carrier
+
+            async with Session.dialing(once, Settings(linger=0.2)) as dialer:
+                near = await dialer.open("c")
+                await near.send(b"x")
+                served = await server.accept()
+                far = await served.accept()
+                assert await far.receive() == b"x"
+                assert served.linger == 0.2
+                links[-1].cut()
+                with pytest.raises(SessionLost, match=r"stayed away for 0\.2 "):
+                    await far.receive()
+            tasks.cancel_scope.cancel()
+
+
 async def test_a_dialer_that_closes_ends_the_session_at_once() -> None:
     with anyio.fail_after(2):
         async with SessionServer.running() as server, anyio.create_task_group() as tasks:

@@ -74,6 +74,8 @@ class Hello(msgspec.Struct, frozen=True, tag="hello"):
     """Channels this side has done with: both `End`s went through."""
     resumed: bool = False
     """In the listener's answer: it knew the session already."""
+    linger: float | None = None
+    """This side's `Settings.linger`. A listener waits for a dialer that went away for this long, at most its own."""
 
 
 class Ack(msgspec.Struct, frozen=True, tag="ack"):
@@ -169,6 +171,7 @@ class FrozenSession(msgspec.Struct, frozen=True):
     carriers: int
     finished: list[str]
     channels: list[FrozenChannel]
+    peer_linger: float | None = None
 
 
 class Handover(msgspec.Struct, frozen=True):
@@ -234,7 +237,10 @@ class Settings:
     """The first wait before a redial; it doubles up to `redial_delay_max`."""
     redial_delay_max: float = 2.0
     linger: float = 30.0
-    """Seconds the dialer goes on redialing, and the listener waits for it, before the session is lost."""
+    """Seconds the dialer goes on redialing, and the listener waits for it, before the session is lost.
+
+    The dialer names its own in `Hello`, and the listener waits the shorter of the two.
+    """
     heartbeat: float = 5.0
     """Seconds of silence on the control lane after which a side sends `Ping`."""
     heartbeat_timeout: float = 20.0
@@ -735,6 +741,15 @@ class Session:
         self._changed = Signal()
         self.carriers = 0
         """Carriers this session has run over."""
+        self.peer_linger: float | None = None
+        """The linger the peer's last `Hello` named."""
+
+    @property
+    def linger(self) -> float:
+        """Seconds a listener waits for its dialer to come back: the dialer's linger, at most this side's."""
+        if self.peer_linger is None:
+            return self.settings.linger
+        return min(self.peer_linger, self.settings.linger)
 
     @classmethod
     @asynccontextmanager
@@ -898,7 +913,16 @@ class Session:
 
     def _hello(self, *, resumed: bool = False) -> bytes:
         return frame(
-            _encode(Hello(self.ident, self._wanted(), self.settings.heartbeat, sorted(self._finished), resumed))
+            _encode(
+                Hello(
+                    self.ident,
+                    self._wanted(),
+                    self.settings.heartbeat,
+                    sorted(self._finished),
+                    resumed,
+                    self.settings.linger,
+                )
+            )
         )
 
     def _silence_timeout(self, peer_heartbeat: float) -> float:
@@ -943,6 +967,7 @@ class Session:
         await self._run_done.wait()
         if self._failure is not None:
             return
+        self.peer_linger = hello.linger
         answer = self._hello(resumed=self._answered)
         # Before the send: one that fails after its bytes left still reached a dialer that then wants `resumed`.
         self._answered = True
@@ -1078,13 +1103,16 @@ class Session:
 
     def _freeze(self) -> FrozenSession:
         channels = [channel._freeze() for channel in self.channels.values()]
-        return FrozenSession(self.ident, self.accepted, self._opened, self.carriers, sorted(self._finished), channels)
+        return FrozenSession(
+            self.ident, self.accepted, self._opened, self.carriers, sorted(self._finished), channels, self.peer_linger
+        )
 
     @classmethod
     def _thaw(cls, frozen: FrozenSession, settings: Settings) -> Session:
         session = cls(frozen.ident, dialer=False, settings=settings)
         session.accepted, session._opened, session.carriers = frozen.accepted, frozen.opened, frozen.carriers
         session._finished = set(frozen.finished)
+        session.peer_linger = frozen.peer_linger
         # The predecessor may have answered without a run to count: a dialer that heard it wants `resumed`.
         session._answered = True
         for channel in frozen.channels:
@@ -1129,7 +1157,7 @@ async def _drain(channel: AnyChannel) -> None:
 class SessionServer:
     """The listener's side: each carrier that arrives starts a session or resumes one.
 
-    A session whose dialer stays away for `Settings.linger` is lost and forgotten.
+    A session whose dialer stays away for its `Session.linger` is lost and forgotten.
 
     A server can hand its sessions to a successor, such as the program a
     server process execs into: see `hand_over`.
@@ -1253,9 +1281,9 @@ class SessionServer:
 
     async def _expire(self, session: Session) -> None:
         """Forget *session* once it failed; fail it if no carrier brings its dialer back within the linger."""
-        with anyio.move_on_after(self.settings.linger) as waited:
+        with anyio.move_on_after(session.linger) as waited:
             await session._wait_for_return()
         if waited.cancelled_caught:
-            session._fail(SessionLost("the dialer stayed away for %g seconds" % (self.settings.linger,)))
+            session._fail(SessionLost("the dialer stayed away for %g seconds" % (session.linger,)))
         if session.failure is not None and self.sessions.get(session.ident) is session:
             del self.sessions[session.ident]
