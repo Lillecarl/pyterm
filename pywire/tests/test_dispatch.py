@@ -9,10 +9,24 @@ from collections.abc import Awaitable
 import anyio
 import pytest
 from test_rpc import close, leave_nothing_behind
-from test_session import a_session_over
+from test_session import Sessions, a_session_over
 
-from pywire.dispatch import Dispatch, JobFailed, JobLost, Queue
-from pywire.session import SessionLost, Settings
+from pywire.dispatch import (
+    Cancel,
+    Dispatch,
+    Job,
+    JobFailed,
+    JobLost,
+    Queue,
+    State,
+    Want,
+    _encode,
+    _Job,
+    _to_worker,
+    _Worker,
+    label,
+)
+from pywire.session import Channel, SessionLost, Settings
 
 
 async def echo(payload: bytes) -> bytes:
@@ -427,6 +441,109 @@ async def test_a_worker_for_a_queue_nobody_feeds_waits() -> None:
                 await dispatch.work("unknown", echo, 1)
             assert waited.cancelled_caught
             await leave_nothing_behind(sessions)
+
+
+ROOMY = b"x" * 2000
+"""Over `FULL`'s outbox: it waits until every message before it is acked."""
+FULL = Settings(outbox=1000)
+
+
+async def a_worker_that_never_reads(sessions: Sessions, queue: Queue, slots: int) -> tuple[Channel, _Worker]:
+    """A worker channel that acks nothing, so the queue's outbox to it stays full; and the queue's view of it."""
+    far = await sessions.dialer.open_reserved(label(queue.name))
+    await far.send(_encode(Want(slots)))
+    while not any(worker.slots for worker in queue._workers):
+        await queue._changed.wait()
+    return far, next(iter(queue._workers))
+
+
+async def until_sending(worker: _Worker) -> _Job:
+    """The job the queue waits for room to send to *worker*: a send that waits fires nothing to wait on."""
+    await anyio.wait_all_tasks_blocked()
+    (sending,) = [job for job in worker.jobs.values() if job.state is State.SENDING]
+    return sending
+
+
+async def test_a_job_waiting_for_room_goes_back_to_the_front_when_its_worker_leaves() -> None:
+    queue = Queue("jobs")
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc", FULL) as sessions,
+            Dispatch.running(sessions.listener, [queue]),
+            Dispatch.running(sessions.dialer) as dispatch,
+            anyio.create_task_group() as tasks,
+        ):
+            far, worker = await a_worker_that_never_reads(sessions, queue, 2)
+            ran: list[bytes] = []
+
+            async def recorded(payload: bytes) -> bytes:
+                ran.append(payload)
+                return payload
+
+            async with anyio.create_task_group() as submitters:
+                submitters.start_soon(_lost, queue)
+                submitters.start_soon(queue.run, ROOMY)
+                assert (await until_sending(worker)).payload == ROOMY
+                submitters.start_soon(queue.run, b"behind")
+                await anyio.lowlevel.checkpoint()
+                far.close()
+                tasks.start_soon(dispatch.work, "jobs", recorded, 1)
+            assert ran == [ROOMY, b"behind"]
+            tasks.cancel_scope.cancel()
+
+
+async def test_a_job_cancelled_while_it_waits_for_room_ends_when_its_worker_leaves() -> None:
+    queue = Queue("jobs")
+    ran: list[bytes] = []
+
+    async def recorded(payload: bytes) -> bytes:
+        ran.append(payload)
+        return payload
+
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc", FULL) as sessions,
+            Dispatch.running(sessions.listener, [queue]),
+            Dispatch.running(sessions.dialer) as dispatch,
+            anyio.create_task_group() as tasks,
+        ):
+            far, worker = await a_worker_that_never_reads(sessions, queue, 2)
+            async with anyio.create_task_group() as submitters:
+                submitters.start_soon(_lost, queue)
+                with anyio.CancelScope() as leaving:
+                    submitters.start_soon(_cancellable, leaving, queue.run(ROOMY))
+                job = await until_sending(worker)
+                leaving.cancel()
+                await anyio.lowlevel.checkpoint()
+                assert job.cancelled
+                far.close()
+            while queue.workers:
+                await queue._changed.wait()
+            assert job.state is State.FINISHED
+            assert not queue._pending
+            tasks.start_soon(dispatch.work, "jobs", recorded, 1)
+            assert await queue.run(b"after") == b"after"
+            assert ran == [b"after"]
+            tasks.cancel_scope.cancel()
+
+
+async def test_a_job_cancelled_while_it_waits_for_room_is_cancelled_on_the_worker_once_sent() -> None:
+    queue = Queue("jobs")
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc", FULL) as sessions,
+            Dispatch.running(sessions.listener, [queue]),
+            anyio.create_task_group() as tasks,
+        ):
+            far, worker = await a_worker_that_never_reads(sessions, queue, 2)
+            tasks.start_soon(queue.run, b"held")
+            with anyio.CancelScope() as leaving:
+                tasks.start_soon(_cancellable, leaving, queue.run(ROOMY))
+            job = await until_sending(worker)
+            leaving.cancel()
+            received = [_to_worker.decode(await far.receive()) for _ in range(3)]
+            assert received == [Job(job.number - 1, b"held"), Job(job.number, ROOMY), Cancel(job.number)]
+            tasks.cancel_scope.cancel()
 
 
 @pytest.mark.parametrize("carrier", ["mux-inproc", "calls-udp", "webtransport-udp"])
