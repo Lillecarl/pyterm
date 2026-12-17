@@ -248,6 +248,14 @@ class Settings:
 
     The dialer names its own in `Hello`, and the listener waits the shorter of the two.
     """
+    ack_delay: float = 0.005
+    """Seconds an ack waits for more to join it, unless a quarter of `outbox` bytes are read and unacked.
+
+    An ack written at once runs in the same loop turns as the work the message
+    started: over pymux, a keystroke reaches its pane about 0.15 ms later.
+    The cost of waiting: the sender's outbox, and `Channel.delivered`, learn
+    of what was read up to this much later.
+    """
     heartbeat: float = 5.0
     """Seconds of silence on the control lane after which a side sends `Ping`."""
     heartbeat_timeout: float = 20.0
@@ -449,7 +457,8 @@ class ChannelBase:
                     await self._changed.wait()
                     continue
                 try:
-                    message = _lane.decode(await read_message(reader, self.session.settings.message_limit))
+                    encoded = await read_message(reader, self.session.settings.message_limit)
+                    message = _lane.decode(encoded)
                     if not isinstance(message, (self._carries, End)) or (
                         message.number > self.wanted and not self._gaps
                     ):
@@ -467,7 +476,7 @@ class ChannelBase:
                     continue
                 self.missed += message.number - self.wanted
                 self.wanted = message.number + 1
-                self.session._ack(self)
+                self.session._ack(self, len(encoded))
                 if isinstance(message, End):
                     self._ended = True
                     await self._forget_if_done()
@@ -750,6 +759,8 @@ class Session:
         self._arrivals: dict[str, Arrived] = {}
         """Per reserved label, the channels the peer opened with it."""
         self._acks: dict[str, int] = {}
+        self._unacked = 0
+        """Bytes read since the last ack went out."""
         self._untaken: set[str] = set()
         """Channels whose lane this side opened on the current carrier, and the peer has not said `Took` for."""
         self._took: list[str] = []
@@ -949,9 +960,13 @@ class Session:
         self._acks_due.fire()
         self._changed.fire()
 
-    def _ack(self, channel: ChannelBase) -> None:
+    def _ack(self, channel: ChannelBase, size: int) -> None:
         self._acks[channel.key] = channel.wanted
+        self._unacked += size
         self._acks_due.fire()
+
+    def _only_acks_wait(self) -> bool:
+        return not (self._forgot or self._took or self._closing) and self._unacked < self.settings.outbox // 4
 
     def _wanted(self) -> dict[str, int]:
         return {key: channel.wanted for key, channel in self.channels.items()}
@@ -1099,10 +1114,15 @@ class Session:
             with anyio.move_on_after(self.settings.heartbeat):
                 while not self._acks and not self._forgot and not self._took and not self._closing:
                     await self._acks_due.wait()
+            if self._acks and self._only_acks_wait():
+                with anyio.move_on_after(self.settings.ack_delay):
+                    while self._only_acks_wait():
+                        await self._acks_due.wait()
             if self._closing:
                 await control.send(frame(_encode(Bye())))
                 await anyio.sleep_forever()
             acks, self._acks = self._acks, {}
+            self._unacked = 0
             forgot, self._forgot = self._forgot, []
             took, self._took = self._took, []
             messages: list[ControlMessage] = [

@@ -397,6 +397,22 @@ async def test_delivered_waits_until_the_peer_has_read_everything() -> None:
             assert read == [b"unread"]
 
 
+async def test_an_ack_waits_its_delay_unless_a_quarter_of_the_outbox_was_read() -> None:
+    settings = Settings(ack_delay=30.0, outbox=4096)
+    with anyio.fail_after(5):
+        async with a_session_over_faults(settings) as (sessions, _links):
+            near = await sessions.dialer.open("c")
+            far = await sessions.listener.accept()
+            await near.send(b"small")
+            assert await far.receive() == b"small"
+            with anyio.move_on_after(0.2) as waited:
+                await near.delivered()
+            assert waited.cancelled_caught
+            await near.send(b"x" * 1024)
+            assert await far.receive() == b"x" * 1024
+            await near.delivered()
+
+
 async def _collect(channel: Channel, into: list[bytes]) -> None:
     into.extend(await read_all(channel))
 
