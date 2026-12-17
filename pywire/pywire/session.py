@@ -1023,9 +1023,12 @@ class Session:
         self._changed.fire()
 
     def _ack(self, channel: ChannelBase, size: int) -> None:
+        # Only the first ack, or the one that ends the wait, changes what the control writer does.
+        first = not self._acks
         self._acks[channel.key] = channel.wanted
         self._unacked += size
-        self._acks_due.fire()
+        if first or not self._only_acks_wait():
+            self._acks_due.fire()
 
     def _only_acks_wait(self) -> bool:
         return (
