@@ -700,15 +700,23 @@ class KeyedChannel(ChannelBase):
     _gaps = True
 
     async def put(self, key: str, value: bytes) -> None:
+        self.put_nowait(key, value)
+        await anyio.lowlevel.checkpoint()
+
+    def put_nowait(self, key: str, value: bytes) -> None:
+        """`put` with no checkpoint after it: for code that may not await."""
         self._check_send(len(key) + len(value))
         self._push(key, value)
-        await anyio.lowlevel.checkpoint()
 
     async def remove(self, key: str) -> None:
         """Say *key* is gone: the peer receives an `Update` whose value is None."""
+        self.remove_nowait(key)
+        await anyio.lowlevel.checkpoint()
+
+    def remove_nowait(self, key: str) -> None:
+        """`remove` with no checkpoint after it."""
         self._check_send(len(key))
         self._push(key, None)
-        await anyio.lowlevel.checkpoint()
 
     def _push(self, key: str, value: bytes | None) -> None:
         self.session._check()
