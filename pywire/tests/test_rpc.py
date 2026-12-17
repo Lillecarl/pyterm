@@ -216,31 +216,28 @@ async def test_a_call_whose_own_side_stops_calling_ends_unanswered() -> None:
         return payload
 
     with anyio.fail_after(10):
-        async with (
-            a_session_over("mux-inproc") as sessions,
-            Calls.running(sessions.listener, {"parked": parked}),
-            anyio.create_task_group() as tasks,
-        ):
+        async with a_session_over("mux-inproc") as sessions, Calls.running(sessions.listener, {"parked": parked}):
             stop = anyio.Event()
             ended: list[BaseException] = []
+            async with anyio.create_task_group() as tasks:
 
-            async def call_until_stopped() -> None:
-                async with Calls.running(sessions.dialer) as calls:
-                    tasks.start_soon(caller, calls)
-                    await stop.wait()
+                async def call_until_stopped() -> None:
+                    async with Calls.running(sessions.dialer) as calls:
+                        tasks.start_soon(caller, calls)
+                        await stop.wait()
 
-            async def caller(calls: Calls) -> None:
-                try:
-                    await calls.call("parked", b"x")
-                except CallUnanswered as unanswered:
-                    ended.append(unanswered)
-                with pytest.raises(CallUnanswered, match="calls stopped here"):
-                    await calls.call("parked", b"y")
+                async def caller(calls: Calls) -> None:
+                    try:
+                        await calls.call("parked", b"x")
+                    except CallUnanswered as unanswered:
+                        ended.append(unanswered)
+                    with pytest.raises(CallUnanswered, match="calls stopped here"):
+                        await calls.call("parked", b"y")
 
-            tasks.start_soon(call_until_stopped)
-            await started.wait()
-            stop.set()
-        assert [str(each) for each in ended] == ["parked: calls stopped here"]
+                tasks.start_soon(call_until_stopped)
+                await started.wait()
+                stop.set()
+            assert [str(each) for each in ended] == ["parked: calls stopped here"]
 
 
 async def test_parked_calls_take_jobs_and_a_cancelled_one_takes_none() -> None:
