@@ -25,7 +25,6 @@ out of `Session.accept`.
 from __future__ import annotations
 
 import contextlib
-import itertools
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -136,12 +135,60 @@ class End(msgspec.Struct, frozen=True, tag="end"):
     number: int
 
 
+HANDOVER_VERSION = 1
+
+
+class FrozenEntry(msgspec.Struct, frozen=True):
+    number: int
+    encoded: bytes
+    key: str | None
+    final: bool
+
+
+class FrozenChannel(msgspec.Struct, frozen=True):
+    key: str
+    label: str
+    kind: Kind
+    opener: bool
+    accepted: bool
+    wanted: int
+    missed: int
+    ending: bool
+    ended: bool
+    limit: int
+    low: int
+    next_number: int
+    dropped: int
+    entries: list[FrozenEntry]
+
+
+class FrozenSession(msgspec.Struct, frozen=True):
+    ident: str
+    accepted: bool
+    opened: int
+    carriers: int
+    finished: list[str]
+    channels: list[FrozenChannel]
+
+
+class Handover(msgspec.Struct, frozen=True):
+    """What `SessionServer.hand_over` gives its successor.
+
+    Old code writes it and new code reads it, so it is the one pywire format
+    that two versions exchange: a change to it keeps every older version readable.
+    """
+
+    version: int
+    sessions: list[FrozenSession]
+
+
 type ControlMessage = Hello | Ack | Forgot | Took | Ping | Bye
 type LaneMessage = Attach | Data | Put | End
 
 _encode = msgspec.msgpack.Encoder().encode
 _control = msgspec.msgpack.Decoder(ControlMessage)
 _lane = msgspec.msgpack.Decoder(LaneMessage)
+_handover = msgspec.msgpack.Decoder(Handover)
 
 ENVELOPE = 64
 """Bytes a `Data` message may add around its payload: tag, number and lengths."""
@@ -253,12 +300,25 @@ class Outbox:
             self.size -= len(entry.encoded)
         return entry
 
+    def _freeze(self) -> list[FrozenEntry]:
+        return [FrozenEntry(entry.number, entry.encoded, entry.key, entry.final) for entry in self.entries.values()]
+
+    def _thaw(self, frozen: FrozenChannel) -> None:
+        self.low, self.next_number = frozen.low, frozen.next_number
+        for entry in frozen.entries:
+            self.entries[entry.number] = Entry(entry.number, entry.encoded, entry.key, entry.final)
+            self.size += len(entry.encoded)
+
 
 @dataclass
 class KeyedOutbox(Outbox):
     """The newest unacked value per key. It never fills: it holds one entry per key."""
 
     latest: dict[str, int] = field(default_factory=dict)
+
+    def _thaw(self, frozen: FrozenChannel) -> None:
+        super()._thaw(frozen)
+        self.latest = {entry.key: entry.number for entry in frozen.entries if entry.key is not None}
 
     def has_room(self, size: int) -> bool:
         return True
@@ -303,6 +363,10 @@ class LossyOutbox(Outbox):
             # Dropped while the lane was writing it: it went out after all.
             self.dropped -= 1
 
+    def _thaw(self, frozen: FrozenChannel) -> None:
+        super()._thaw(frozen)
+        self.dropped = frozen.dropped
+
 
 class Update(NamedTuple):
     """What a keyed channel receives: the newest value of *key*, or None once the key is gone."""
@@ -329,6 +393,8 @@ class ChannelBase:
         self.key = key
         self.label = label
         self.opener = opener
+        self.accepted = opener
+        """The application holds it: it opened it, or `accept` returned it."""
         self.outbox = self._outbox(session.settings.outbox if limit is None else limit)
         self.wanted = 0
         """The number of the next message this side wants."""
@@ -377,6 +443,8 @@ class ChannelBase:
                     if self._reader is reader:
                         await self._changed.wait()
                     continue
+                # A session handed over meanwhile recorded `wanted` as it was: consuming more here loses it.
+                self.session._check()
                 if message.number < self.wanted:
                     continue
                 self.missed += message.number - self.wanted
@@ -399,7 +467,8 @@ class ChannelBase:
 
     def _end(self) -> None:
         """`aclose` without waiting for room: safe where no await may run, such as a cancelled call."""
-        if self._ending:
+        # A failed session sends nothing more; one handed over must not number a message its successor numbers too.
+        if self._ending or self.session.failure is not None:
             return
         self._ending = True
         self.outbox.push(End(self.outbox.next_number))
@@ -454,6 +523,33 @@ class ChannelBase:
             self._changed.fire()
         with contextlib.suppress(*CARRIER_ERRORS):
             await lane.aclose()
+
+    def _freeze(self) -> FrozenChannel:
+        outbox = self.outbox
+        return FrozenChannel(
+            self.key,
+            self.label,
+            self.kind,
+            self.opener,
+            self.accepted,
+            self.wanted,
+            self.missed,
+            self._ending,
+            self._ended,
+            outbox.limit,
+            outbox.low,
+            outbox.next_number,
+            outbox.dropped if isinstance(outbox, LossyOutbox) else 0,
+            outbox._freeze(),
+        )
+
+    @staticmethod
+    def _thaw(session: Session, frozen: FrozenChannel) -> AnyChannel:
+        channel = CHANNELS[frozen.kind](session, frozen.key, frozen.label, opener=frozen.opener, limit=frozen.limit)
+        channel.accepted, channel.wanted, channel.missed = frozen.accepted, frozen.wanted, frozen.missed
+        channel._ending, channel._ended = frozen.ending, frozen.ended
+        channel.outbox._thaw(frozen)
+        return channel
 
 
 class Channel(ChannelBase):
@@ -595,7 +691,12 @@ class Session:
         self.channels: dict[str, AnyChannel] = {}
         self._finished: set[str] = set()
         """Channels done with here that the peer may not be done with: kept until its Hello says so."""
-        self._numbers = itertools.count()
+        self._opened = 0
+        """Channels this side opened: the number in the next one's key."""
+        self.accepted = dialer
+        """The application holds it: it dialed it, or `SessionServer.accept` returned it."""
+        self._answered = False
+        """The listener sent the dialer a `Hello`, here or before a handover: later ones say `resumed`."""
         self._accept_send, self._accept_receive = anyio.create_memory_object_stream[AnyChannel](64)
         self._arrivals: dict[str, Arrived] = {}
         """Per reserved label, the channels the peer opened with it."""
@@ -663,7 +764,8 @@ class Session:
         return await self._open(kind(self, self._next_key(), label, opener=True, limit=outbox))
 
     def _next_key(self) -> str:
-        return "%s%d" % ("d" if self.dialer else "l", next(self._numbers))
+        self._opened += 1
+        return "%s%d" % ("d" if self.dialer else "l", self._opened - 1)
 
     def _arrived(self, pattern: str) -> Arrived:
         """The channels the peer opened with a reserved label of *pattern*, kept from the first one on."""
@@ -680,10 +782,12 @@ class Session:
         A label's pattern is its part before the first `/`: `~topic/sizes` is of `~topic`.
         """
         try:
-            return await self._arrived(pattern).receive.receive()
+            channel = await self._arrived(pattern).receive.receive()
         except anyio.EndOfStream:
             self._check()
             raise
+        channel.accepted = True
+        return channel
 
     async def _open[C: AnyChannel](self, channel: C) -> C:
         await anyio.lowlevel.checkpoint_if_cancelled()
@@ -698,10 +802,12 @@ class Session:
 
     async def accept(self) -> AnyChannel:
         try:
-            return await self._accept_receive.receive()
+            channel = await self._accept_receive.receive()
         except anyio.EndOfStream:
             self._check()
             raise
+        channel.accepted = True
+        return channel
 
     async def wait_idle(self) -> None:
         """Until every channel is done: both `End`s through, and every message acked."""
@@ -821,8 +927,11 @@ class Session:
         if self._run_scope is not None:
             self._run_scope.cancel()
         await self._run_done.wait()
+        if self._failure is not None:
+            return
         with anyio.fail_after(self.settings.hello_timeout):
-            await control.send(self._hello(resumed=self.carriers > 0))
+            await control.send(self._hello(resumed=self._answered))
+        self._answered = True
         await self._run(carrier, control, reader, hello)
 
     async def _run(self, carrier: Carrier, control: Lane, reader: BufferedByteReceiveStream, peer: Hello) -> None:
@@ -941,11 +1050,35 @@ class Session:
             )
         channel._attach(lane, reader, wanted.get(attach.channel, 0))
         if fresh:
-            reserved = attach.label.startswith(RESERVED)
-            queue = self._arrived(attach.label.partition("/")[0]).send if reserved else self._accept_send
-            with contextlib.suppress(anyio.ClosedResourceError):
-                await queue.send(channel)
+            await self._offer(channel)
         await channel._pump(lane)
+
+    async def _offer(self, channel: AnyChannel) -> None:
+        """Queue a channel the peer opened for `accept`, or for `accept_reserved` if its label is reserved."""
+        reserved = channel.label.startswith(RESERVED)
+        queue = self._arrived(channel.label.partition("/")[0]).send if reserved else self._accept_send
+        with contextlib.suppress(anyio.ClosedResourceError):
+            await queue.send(channel)
+
+    def _freeze(self) -> FrozenSession:
+        channels = [channel._freeze() for channel in self.channels.values()]
+        return FrozenSession(self.ident, self.accepted, self._opened, self.carriers, sorted(self._finished), channels)
+
+    @classmethod
+    def _thaw(cls, frozen: FrozenSession, settings: Settings) -> Session:
+        session = cls(frozen.ident, dialer=False, settings=settings)
+        session.accepted, session._opened, session.carriers = frozen.accepted, frozen.opened, frozen.carriers
+        session._finished = set(frozen.finished)
+        # The predecessor may have answered without a run to count: a dialer that heard it wants `resumed`.
+        session._answered = True
+        for channel in frozen.channels:
+            session.channels[channel.key] = ChannelBase._thaw(session, channel)
+        return session
+
+    async def _offer_unaccepted(self) -> None:
+        """Queue again, in the order they came, the channels the predecessor's application never accepted."""
+        for channel in [channel for channel in self.channels.values() if not channel.accepted]:
+            await self._offer(channel)
 
     async def _attach_opened(self, carrier: Carrier, channel: AnyChannel, peer_wants: int) -> None:
         while len(self._untaken) >= self.settings.attaching:
@@ -963,6 +1096,9 @@ class SessionServer:
     """The listener's side: each carrier that arrives starts a session or resumes one.
 
     A session whose dialer stays away for `Settings.linger` is lost and forgotten.
+
+    A server can hand its sessions to a successor, such as the program a
+    server process execs into: see `hand_over`.
     """
 
     def __init__(self, tasks: anyio.abc.TaskGroup, settings: Settings | None = None) -> None:
@@ -970,14 +1106,25 @@ class SessionServer:
         self.sessions: dict[str, Session] = {}
         self._tasks = tasks
         self._closed = False
+        self._handed_over = False
         self._accept_send, self._accept_receive = anyio.create_memory_object_stream[Session](64)
 
     @classmethod
     @asynccontextmanager
-    async def running(cls, settings: Settings | None = None) -> AsyncIterator[SessionServer]:
-        """A server whose sessions expire while the block runs. On exit every session is lost."""
+    async def running(
+        cls, settings: Settings | None = None, handover: bytes | None = None
+    ) -> AsyncIterator[SessionServer]:
+        """A server whose sessions expire while the block runs. On exit every session is lost.
+
+        With *handover*, from a predecessor's `hand_over`, it serves the predecessor's sessions on.
+        """
+        frozen = None if handover is None else _handover.decode(handover)
+        if frozen is not None and frozen.version != HANDOVER_VERSION:
+            raise ValueError("a handover of version %d; this pywire reads %d" % (frozen.version, HANDOVER_VERSION))
         async with anyio.create_task_group() as tasks:
             server = cls(tasks, settings)
+            if frozen is not None:
+                server._thaw(frozen)
             try:
                 yield server
             finally:
@@ -987,7 +1134,39 @@ class SessionServer:
                 tasks.cancel_scope.cancel()
 
     async def accept(self) -> Session:
-        return await self._accept_receive.receive()
+        session = await self._accept_receive.receive()
+        session.accepted = True
+        return session
+
+    def hand_over(self) -> bytes:
+        """Serve no more, and say what a successor needs to serve every session on: give it to `running`.
+
+        Each session fails here, so the application here sends and receives
+        nothing more on it. Its dialer comes back to the successor and loses no
+        message: the successor resends what the peer has not acked, and the peer
+        resends what the application here has not received. What the
+        application here did receive, it hands over itself. In the successor,
+        `sessions` and each session's `channels` give back what it held, by
+        ident and by key. A session or channel it had not accepted yet arrives
+        through `accept` again.
+        """
+        self._handed_over = True
+        live = [session for session in self.sessions.values() if session.failure is None]
+        handover = Handover(HANDOVER_VERSION, [session._freeze() for session in live])
+        for session in live:
+            session._fail(SessionLost("the server handed the session over"))
+        return _encode(handover)
+
+    def _thaw(self, handover: Handover) -> None:
+        for frozen in handover.sessions:
+            session = self.sessions[frozen.ident] = Session._thaw(frozen, self.settings)
+            self._tasks.start_soon(self._expire, session)
+            self._tasks.start_soon(session._offer_unaccepted)
+        self._tasks.start_soon(self._offer_unaccepted, [s for s in self.sessions.values() if not s.accepted])
+
+    async def _offer_unaccepted(self, sessions: list[Session]) -> None:
+        for session in sessions:
+            await self._accept_send.send(session)
 
     async def serve_all(self, arrivals: Arrivals) -> None:
         """Serve every carrier that arrives, each until it fails, then close it. Returns when the listener is gone."""
@@ -1013,6 +1192,9 @@ class SessionServer:
                 hello = _control.decode(await read_message(reader, self.settings.message_limit))
             if not isinstance(hello, Hello) or control.label != CONTROL:
                 raise FramingError("a carrier began with %r" % (hello,))
+            if self._handed_over:
+                # No answer: a dialer that hears none tries again, and in time reaches the successor.
+                return
             session = self.sessions.get(hello.session)
             if session is None or session.failure is not None:
                 session = self.sessions[hello.session] = Session(hello.session, dialer=False, settings=self.settings)
