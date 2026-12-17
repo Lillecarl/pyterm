@@ -181,6 +181,15 @@ class MuxStream(Lane):
             view = view[room:]
             self.mux._ready(self)
 
+    def send_nowait(self, item: bytes) -> bool:
+        if self._closed or self._eof_queued or self._failure is not None:
+            return False
+        if len(self._outbox) + len(item) > self.mux.settings.send_buffer:
+            return False
+        self._outbox += item
+        self.mux._ready(self)
+        return True
+
     async def receive(self, max_bytes: int = 65536) -> bytes:
         await anyio.lowlevel.checkpoint()
         while True:

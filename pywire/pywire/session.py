@@ -490,7 +490,7 @@ class ChannelBase:
             return
         self._ending = True
         self.outbox.push(End(self.outbox.next_number))
-        self._changed.fire()
+        self._queued()
 
     async def delivered(self) -> None:
         """Until the peer's application read everything sent here: for a program about to exit.
@@ -509,6 +509,19 @@ class ChannelBase:
             if self._ending:
                 raise anyio.ClosedResourceError
         self.session._check()
+
+    def _queued(self) -> None:
+        """The newest outbox entry goes straight to the lane when the lane is caught up and has room.
+
+        Otherwise the pump writes it. The pump's wakeup and the lane's checkpoint cost two loop turns a message.
+        """
+        lane, number = self._lane, self.outbox.next_number - 1
+        entry = self.outbox.entries.get(number)
+        # `_sent` equals the newest number only while the pump waits: never while it writes an older entry.
+        if lane is not None and entry is not None and self._sent == number and lane.send_nowait(entry.encoded):
+            self._sent = number + 1
+            self.outbox.written(entry)
+        self._changed.fire()
 
     async def _pump(self, lane: Lane) -> None:
         """Write the outbox to *lane*, in number order, until the channel is done or the lane fails.
@@ -594,7 +607,7 @@ class Channel(ChannelBase):
         self._check_send(len(payload))
         await self._room(len(payload))
         self.outbox.push(Data(self.outbox.next_number, payload))
-        self._changed.fire()
+        self._queued()
 
     def send_nowait(self, payload: bytes) -> bool:
         """`send` if the outbox has room now. False, and nothing sent, if it has none."""
@@ -603,7 +616,7 @@ class Channel(ChannelBase):
         if not self.outbox.has_room(len(payload)):
             return False
         self.outbox.push(Data(self.outbox.next_number, payload))
-        self._changed.fire()
+        self._queued()
         return True
 
     async def receive(self) -> bytes:
@@ -659,7 +672,7 @@ class LossyChannel(Channel):
         self._check_send(len(payload))
         self.session._check()
         self.outbox.push(Data(self.outbox.next_number, payload))
-        self._changed.fire()
+        self._queued()
         await anyio.lowlevel.checkpoint()
 
 
@@ -691,7 +704,7 @@ class KeyedChannel(ChannelBase):
     def _push(self, key: str, value: bytes | None) -> None:
         self.session._check()
         self.outbox.push(Put(self.outbox.next_number, key, value), key)
-        self._changed.fire()
+        self._queued()
 
     async def receive(self) -> Update:
         """The next update. `EndOfStream` once the peer's `End` arrived."""

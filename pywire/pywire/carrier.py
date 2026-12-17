@@ -28,6 +28,10 @@ class Lane(anyio.abc.ByteStream):
     label: str
     """What the opener named the lane."""
 
+    def send_nowait(self, item: bytes) -> bool:
+        """`send` if it can finish without waiting. False, and nothing sent, if it cannot or the lane cannot tell."""
+        return False
+
 
 class Carrier(Protocol):
     async def open(self, label: str) -> Lane: ...
