@@ -158,3 +158,34 @@ async def test_writable_paces_an_ordered_sender_by_the_lane_not_the_outbox(carri
             assert isinstance(far, Channel)
             for _ in range(sent):
                 assert await far.receive() == message
+
+
+async def test_unwritten_is_what_writable_waits_for(carrier: str) -> None:
+    message, count = b"x" * 10_000, 200
+    with anyio.fail_after(10):
+        async with a_session_over(carrier, Settings(outbox=16 << 20)) as sessions:
+            near: Channel = await sessions.dialer.open("frames")
+            for _ in range(count):
+                assert near.send_nowait(message)
+            assert near.unwritten >= count * len(message)
+            far = await sessions.listener.accept()
+            assert isinstance(far, Channel)
+            for _ in range(count):
+                assert await far.receive() == message
+            await near.writable()
+            assert near.unwritten == 0
+
+
+async def test_send_nowait_refuses_past_the_outbox_and_close_ends_at_once(carrier: str) -> None:
+    message = b"x" * 10_000
+    with anyio.fail_after(10):
+        async with a_session_over(carrier, Settings(outbox=15_000)) as sessions:
+            near: Channel = await sessions.dialer.open("frames")
+            assert near.send_nowait(message)
+            assert not near.send_nowait(message)
+            near.close()
+            with pytest.raises(anyio.ClosedResourceError):
+                near.send_nowait(message)
+            far = await sessions.listener.accept()
+            assert isinstance(far, Channel)
+            assert await read_all(far) == [message]

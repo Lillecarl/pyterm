@@ -112,7 +112,7 @@ class Calls:
         except anyio.EndOfStream:
             raise CallUnanswered(method, "the peer ended the call unanswered") from None
         finally:
-            channel._end()
+            channel.close()
             self._tasks.start_soon(_drain, channel)
         if isinstance(answer, Failed):
             raise (NoSuchMethod if answer.failure is Failure.UNKNOWN else CallFailed)(method, answer.message)
@@ -146,7 +146,7 @@ class Calls:
                             encoded = _encode(Failed(Failure.RAISED, too_big))
                         await channel.send(encoded)
             finally:
-                channel._end()
+                channel.close()
 
     async def _run(self, encoded: bytes) -> Answer:
         try:

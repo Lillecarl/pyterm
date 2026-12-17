@@ -72,7 +72,7 @@ class Subscribers[C: Channel | KeyedChannel]:
         """End the subscription on *channel*."""
         if self._channels.pop(id(channel), None) is not None:
             self._changed.fire()
-        channel._end()
+        channel.close()
 
     def check(self, size: int) -> None:
         """`ValueError` if a subscriber's session limits messages to under *size* bytes. Cuts those that left."""
@@ -137,7 +137,7 @@ class Topic:
                 if self._joined_at.get(id(subscriber), 0) > number:
                     continue
                 try:
-                    if not subscriber._send_nowait(payload):
+                    if not subscriber.send_nowait(payload):
                         full.append(subscriber)
                 except GONE:
                     self.subscribers.cut(subscriber)
@@ -164,7 +164,7 @@ class Topic:
             return
         snapshot = self.snapshot()
         try:
-            if not subscriber._send_nowait(snapshot):
+            if not subscriber.send_nowait(snapshot):
                 raise RuntimeError("a new channel's outbox is empty, so it has room")
         except ValueError:
             return
@@ -194,7 +194,7 @@ class LossyTopic:
         self.subscribers.check(len(payload))
         for subscriber in self.subscribers:
             try:
-                subscriber._send_nowait(payload)
+                subscriber.send_nowait(payload)
             except GONE:
                 self.subscribers.cut(subscriber)
         await anyio.lowlevel.checkpoint()
@@ -246,7 +246,7 @@ class KeyedTopic:
             return
         for key, value in self.values.items():
             if not _pushed(subscriber, key, value):
-                subscriber._end()
+                subscriber.close()
                 return
         self.subscribers.add(subscriber)
 
@@ -389,7 +389,7 @@ class Topics:
             self._leave(channel)
 
     def _leave(self, channel: AnyChannel) -> None:
-        channel._end()
+        channel.close()
         self._tasks.start_soon(_drain, channel)
 
     async def _serve(self) -> None:
@@ -410,7 +410,7 @@ class Topics:
         finally:
             if topic is not None:
                 topic.subscribers.cut(channel)
-            channel._end()
+            channel.close()
 
 
 async def _drain(channel: AnyChannel) -> None:

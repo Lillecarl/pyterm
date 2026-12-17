@@ -305,7 +305,7 @@ class Dispatch:
             await pull.channel.send(_encode(Want(slots)))
             await pull.run(stop)
         finally:
-            pull.channel._end()
+            pull.channel.close()
             self._tasks.start_soon(_drain, pull.channel)
 
     async def _serve(self) -> None:
@@ -321,7 +321,7 @@ class Dispatch:
                 await queue._serve(_Worker(channel))
             await _drain(channel)
         finally:
-            channel._end()
+            channel.close()
 
 
 class _Pull:

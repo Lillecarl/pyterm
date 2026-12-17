@@ -405,6 +405,26 @@ async def test_a_session_whose_dialer_returns_in_time_lives_on() -> None:
             assert sessions.server.sessions == {sessions.listener.ident: sessions.listener}
 
 
+async def test_a_stalled_carrier_that_resumes_delivers_what_waited() -> None:
+    """More than the link and the lane's window hold waits while it stalls, and all of it arrives after."""
+    message, count = b"x" * 100_000, 5
+    with anyio.fail_after(5):
+        async with a_session_over_faults(Settings()) as (sessions, links):
+            near = await sessions.dialer.open("c")
+            far = await sessions.listener.accept()
+            links[-1].stall()
+            for _ in range(count):
+                await near.send(message)
+            await anyio.sleep(0.05)
+            assert near.unwritten > 0
+            links[-1].resume()
+            for _ in range(count):
+                assert await far.receive() == message
+            await near.writable()
+            assert near.unwritten == 0
+            assert len(links) == 1
+
+
 async def test_a_carrier_gone_silent_is_replaced() -> None:
     """A link that stops passing bytes raises nothing; the heartbeat ends it and the dialer brings another."""
     settings = Settings(heartbeat=0.05, heartbeat_timeout=0.3)

@@ -465,13 +465,13 @@ class ChannelBase:
         """Send `End` after everything sent before it. The peer's reading ends once it has them all."""
         if self._ending:
             return
-        # Another aclose, or an `_end`, may end the channel while this one waits: it is ended either way.
+        # Another aclose, or a `close`, may end the channel while this one waits: it is ended either way.
         with contextlib.suppress(anyio.ClosedResourceError):
             await self._room(0)
-        self._end()
+        self.close()
 
-    def _end(self) -> None:
-        """`aclose` without waiting for room: safe where no await may run, such as a cancelled call."""
+    def close(self) -> None:
+        """`aclose` without waiting for room: for where no await may run, such as a cancelled call."""
         # A failed session sends nothing more; one handed over must not number a message its successor numbers too.
         if self._ending or self.session.failure is not None:
             return
@@ -574,7 +574,7 @@ class Channel(ChannelBase):
         self.outbox.push(Data(self.outbox.next_number, payload))
         self._changed.fire()
 
-    def _send_nowait(self, payload: bytes) -> bool:
+    def send_nowait(self, payload: bytes) -> bool:
         """`send` if the outbox has room now. False, and nothing sent, if it has none."""
         self._check_send(len(payload))
         self.session._check()
@@ -590,6 +590,15 @@ class Channel(ChannelBase):
         if not isinstance(message, Data):
             raise FramingError("%r on %r" % (message, self))
         return message.payload
+
+    @property
+    def unwritten(self) -> int:
+        """Bytes sent here that no lane has written yet: they wait for room on the lane, or for a carrier."""
+        entries = self.outbox.entries
+        start = max(self._sent if self._lane is not None else 0, self.outbox.low)
+        return sum(
+            len(entry.encoded) for number in range(start, self.outbox.next_number) if (entry := entries.get(number))
+        )
 
     async def writable(self) -> None:
         """Until a lane carries the channel and every message sent so far is written to it.
@@ -1197,7 +1206,7 @@ class SessionServer:
             for channel in session.channels.values():
                 # A pattern's state stayed with the predecessor: a call's request, say, is read and gone.
                 if channel.accepted and channel.label.startswith(RESERVED):
-                    channel._end()
+                    channel.close()
                     self._tasks.start_soon(_drain, channel)
         self._tasks.start_soon(self._offer_unaccepted, [s for s in self.sessions.values() if not s.accepted])
 
