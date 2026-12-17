@@ -18,6 +18,7 @@ from pywire.dispatch import (
     JobFailed,
     JobLost,
     Queue,
+    Slots,
     State,
     Want,
     _encode,
@@ -113,6 +114,96 @@ async def test_one_job_goes_to_one_of_two_parked_workers() -> None:
             await anyio.sleep(0.05)
             assert len(ran) == 1
             tasks.cancel_scope.cancel()
+
+
+async def test_a_worker_that_lowers_its_slots_finishes_what_it_holds_and_then_runs_fewer() -> None:
+    queue = Queue("jobs")
+    slots = Slots(3)
+    release = anyio.Event()
+    running = 0
+    most_after = 0
+    lowered = False
+
+    async def gated(payload: bytes) -> bytes:
+        nonlocal running, most_after
+        running += 1
+        if lowered:
+            most_after = max(most_after, running)
+        await release.wait()
+        await anyio.sleep(0.005)
+        running -= 1
+        return payload
+
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc") as sessions,
+            Dispatch.running(sessions.listener, [queue]),
+            Dispatch.running(sessions.dialer) as dispatch,
+            anyio.create_task_group() as tasks,
+        ):
+            tasks.start_soon(dispatch.work, "jobs", gated, slots)
+            async with anyio.create_task_group() as submitters:
+                for number in range(10):
+                    submitters.start_soon(queue.run, b"%d" % (number,))
+                await anyio.wait_all_tasks_blocked()
+                assert running == 3
+                slots.value = 1
+                lowered = True
+                await anyio.wait_all_tasks_blocked()
+                release.set()
+            assert most_after == 1, "the three held finish before a new one starts, and then one at a time"
+            tasks.cancel_scope.cancel()
+
+
+async def test_a_worker_that_lowers_its_slots_runs_one_at_a_time_once_the_held_are_done() -> None:
+    queue = Queue("jobs")
+    slots = Slots(3)
+    running = 0
+    most = 0
+
+    async def counted(payload: bytes) -> bytes:
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await anyio.sleep(0.005)
+        running -= 1
+        return payload
+
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc") as sessions,
+            Dispatch.running(sessions.listener, [queue]),
+            Dispatch.running(sessions.dialer) as dispatch,
+            anyio.create_task_group() as tasks,
+        ):
+            tasks.start_soon(dispatch.work, "jobs", counted, slots)
+            while not any(worker.slots for worker in queue._workers):
+                await queue._changed.wait()
+            slots.value = 1
+            while not any(worker.slots == 1 for worker in queue._workers):
+                await queue._changed.wait()
+            async with anyio.create_task_group() as submitters:
+                for number in range(10):
+                    submitters.start_soon(queue.run, b"%d" % (number,))
+            assert most == 1
+            slots.value = 4
+            while not any(worker.slots == 4 for worker in queue._workers):
+                await queue._changed.wait()
+            most = 0
+            async with anyio.create_task_group() as submitters:
+                for number in range(10):
+                    submitters.start_soon(queue.run, b"%d" % (number,))
+            assert most == 4
+            tasks.cancel_scope.cancel()
+
+
+def test_slots_cannot_be_negative() -> None:
+    with pytest.raises(ValueError, match="negative"):
+        Slots(-1)
+    slots = Slots(1)
+    with pytest.raises(ValueError, match="negative"):
+        slots.value = -1
+    assert slots.value == 1
 
 
 async def test_a_handler_that_raises_fails_the_job_and_frees_the_slot() -> None:

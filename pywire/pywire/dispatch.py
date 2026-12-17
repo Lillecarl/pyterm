@@ -41,7 +41,7 @@ def label(name: str) -> str:
 
 
 class Want(msgspec.Struct, frozen=True, tag="want"):
-    """Worker to queue: *slots* more jobs at once."""
+    """Worker to queue: *slots* more jobs at once, or fewer when negative."""
 
     slots: int
 
@@ -97,6 +97,33 @@ _to_worker = msgspec.msgpack.Decoder(ToWorker)
 
 Handler = Callable[[bytes], Awaitable[bytes]]
 """Runs one job: takes its payload, returns its result."""
+
+
+class Slots:
+    """How many jobs a worker runs at once, which its owner may change while `Dispatch.work` runs.
+
+    A lower value takes no job from the worker: the ones held finish, and the
+    queue sends a new one only once fewer than *value* are held.
+    """
+
+    def __init__(self, value: int) -> None:
+        self._value = _counted(value)
+        self.changed = Signal()
+
+    @property
+    def value(self) -> int:
+        return self._value
+
+    @value.setter
+    def value(self, value: int) -> None:
+        self._value = _counted(value)
+        self.changed.fire()
+
+
+def _counted(value: int) -> int:
+    if value < 0:
+        raise ValueError("slots cannot be negative: %d" % (value,))
+    return value
 
 
 class JobFailed(Exception):
@@ -233,7 +260,7 @@ class Queue:
         with contextlib.suppress(*GONE):
             while True:
                 while not (
-                    worker.cancels or (not worker.stopped and (worker.stopping or (worker.slots and self._pending)))
+                    worker.cancels or (not worker.stopped and (worker.stopping or (worker.slots > 0 and self._pending)))
                 ):
                     await self._changed.wait()
                 if worker.cancels:
@@ -294,16 +321,17 @@ class Dispatch:
             finally:
                 tasks.cancel_scope.cancel()
 
-    async def work(self, name: str, handler: Handler, slots: int, stop: anyio.Event | None = None) -> None:
+    async def work(self, name: str, handler: Handler, slots: int | Slots, stop: anyio.Event | None = None) -> None:
         """Run the peer's queue *name*'s jobs, *slots* at once, until *stop* is set and the jobs held are done.
 
+        *slots* as a `Slots` may change while this runs.
         Cancelling `work` cancels the jobs held, and their submitters get `JobLost`.
         `SessionLost` if the session goes first.
         """
+        slots = slots if isinstance(slots, Slots) else Slots(slots)
         pull = _Pull(self.session, await self.session.open_reserved(label(name)), handler)
         try:
-            await pull.channel.send(_encode(Want(slots)))
-            await pull.run(stop)
+            await pull.run(slots, stop)
         finally:
             pull.channel.close()
             self._tasks.start_soon(_drain, pull.channel)
@@ -339,14 +367,17 @@ class _Pull:
         """The queue left."""
         self.lost: SessionLost | None = None
 
-    async def run(self, stop: anyio.Event | None) -> None:
+    async def run(self, slots: Slots, stop: anyio.Event | None) -> None:
         """Until the queue leaves, or it stopped and the jobs held are done.
 
         The reason goes through attributes and not out of the task group, so
         `SessionLost` reaches the caller bare and not in an `ExceptionGroup`.
         """
+        said = slots.value
+        await self.channel.send(_encode(Want(said)))
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(self._read, tasks)
+            tasks.start_soon(self._say_slots, slots, said)
             if stop is not None:
                 tasks.start_soon(self._stop_when, stop)
             while not (self.ended or self.lost or (self.stopped and not self.running)):
@@ -394,6 +425,16 @@ class _Pull:
         finally:
             del self.running[job.job]
             self.changed.fire()
+
+    async def _say_slots(self, slots: Slots, said: int) -> None:
+        """Each change of *slots*, as the difference from what the queue was told."""
+        with contextlib.suppress(*GONE):
+            while True:
+                while slots.value == said:
+                    await slots.changed.wait()
+                value = slots.value
+                await self.channel.send(_encode(Want(value - said)))
+                said = value
 
     async def _stop_when(self, stop: anyio.Event) -> None:
         await stop.wait()

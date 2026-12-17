@@ -174,7 +174,10 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
   and a running one is cancelled on the worker.
 - **A job over the worker's message limit fails** with `JobFailed`.
 - **A worker for a name the peer does not feed waits.**
-- **A worker cannot lower its slots while it runs** (Lillecarl/pyterm#1131).
+- **A worker's slots may change while it runs.** `work(..., slots=Slots(n))`
+  sends each change of `slots.value` as a `Want` delta. A lower value takes
+  no job back: the jobs held finish, and a new one comes only once fewer than
+  the value are held. Carl chose this over a stop and a rejoin.
 
 ### Push, as built
 
