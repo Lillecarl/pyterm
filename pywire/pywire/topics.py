@@ -97,10 +97,10 @@ class Joined(NamedTuple):
 class Topic:
     """Messages in order, for every subscriber. A join gets the publisher's snapshot first.
 
-    A send waits for a subscriber whose outbox is full, up to *cut_after*
-    seconds, and then cuts it. A cut subscriber reads what it has, then
-    rejoins and gets a new snapshot. A stuck subscriber so holds up a send by
-    *cut_after* at most, and the others not at all.
+    A send waits for a subscriber whose outbox is full, and cuts it once it
+    reads nothing for *cut_after* seconds. A cut subscriber reads what it has,
+    then rejoins and gets a new snapshot. A subscriber that reads slowly but
+    steadily is kept, and holds up the sends that wait for it.
 
     *snapshot* builds what a joiner reads first, such as the log so far. A
     snapshot over a subscriber's message limit leaves that subscription
@@ -118,7 +118,7 @@ class Topic:
         self.snapshot = snapshot
         self.cut_after = cut_after
         self.cuts = 0
-        """Subscribers cut for being slow."""
+        """Subscribers cut for reading nothing for *cut_after*."""
         self.subscribers = Subscribers[Channel]()
         self._sending = anyio.Lock()
         self._begun = 0
@@ -151,9 +151,14 @@ class Topic:
     async def _wait_for(self, subscriber: Channel, payload: bytes) -> None:
         # A subscriber that left or lost its session goes too, but is no cut.
         with contextlib.suppress(*GONE):
-            with anyio.move_on_after(self.cut_after):
-                await subscriber.send(payload)
-                return
+            while True:
+                # What the subscriber's application acked: it moves only as the subscriber reads.
+                acked = subscriber.outbox.low
+                with anyio.move_on_after(self.cut_after):
+                    await subscriber.send(payload)
+                    return
+                if subscriber.outbox.low == acked:
+                    break
             if subscriber in self.subscribers:
                 self.cuts += 1
         self.subscribers.cut(subscriber)

@@ -173,6 +173,31 @@ async def test_an_ordered_message_over_a_subscriber_s_message_limit_fails_the_se
             assert await subscription.receive() == b"small"
 
 
+async def test_a_subscriber_that_reads_slowly_but_steadily_is_not_cut() -> None:
+    """A read every 0.1 s, under `cut_after`; the big message waits for four of them, well over it."""
+    topic = Topic("log", cut_after=0.2)
+    lines = [b"%d " % (number,) + b"x" * 1000 for number in range(4)]
+    big = b"x" * 4000
+    with anyio.fail_after(20):
+        async with (
+            a_session_over("mux-inproc", Settings(outbox=5_000, ack_delay=0)) as sessions,
+            Topics.running(sessions.listener, [topic]),
+            Topics.running(sessions.dialer) as topics,
+            topics.subscribe("log") as subscription,
+        ):
+            assert await subscription.receive() == Joined(b"")
+            for line in lines:
+                await topic.send(line)
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(topic.send, big)
+                for line in lines:
+                    await anyio.sleep(0.1)
+                    assert await subscription.receive() == line
+                assert await subscription.receive() == big
+            assert topic.cuts == 0
+            assert subscription.rejoins == 0
+
+
 async def test_a_keyed_subscriber_gets_every_value_then_each_change(carrier: str) -> None:
     sizes = KeyedTopic("sizes")
     await sizes.put("window 1", b"80x24")

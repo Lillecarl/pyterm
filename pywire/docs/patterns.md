@@ -140,10 +140,11 @@ patterns are a few lines over `Session.open`, and some are not needed at all.
     gets each message once: in its snapshot, or as a message.
   - keyed: every key's value.
   - lossy: nothing from before the join.
-- **A slow ordered subscriber is cut.** A send waits for every full
-  subscriber at once, up to `cut_after` seconds, then cuts the ones still
-  full. A cut subscriber reads what it has, then rejoins on its own and reads
-  a new `Joined`. It so misses nothing, and the gap is marked.
+- **A stuck ordered subscriber is cut.** A send waits for every full
+  subscriber at once, and cuts one that acks nothing for `cut_after`
+  seconds. One that reads slowly but steadily is kept, and the send waits
+  for it. A cut subscriber reads what it has, then rejoins on its own and
+  reads a new `Joined`. It so misses nothing, and the gap is marked.
 - **A message over a subscriber's message limit fails the send**, and
   nothing is sent to anyone.
 - **A subscription to a name the peer does not publish waits**, as does one
