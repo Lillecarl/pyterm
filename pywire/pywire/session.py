@@ -81,6 +81,8 @@ class Hello(msgspec.Struct, frozen=True, tag="hello"):
     """In the listener's answer: it knew the session already."""
     linger: float | None = None
     """This side's `Settings.linger`. A listener waits for a dialer that went away for this long, at most its own."""
+    replaces: str | None = None
+    """A session this dialer gave up on: the listener ends it at once, rather than wait out its linger."""
 
 
 class Ack(msgspec.Struct, frozen=True, tag="ack"):
@@ -757,6 +759,8 @@ class Session:
         """Carriers this session has run over."""
         self.peer_linger: float | None = None
         """The linger the peer's last `Hello` named."""
+        self.replaces: str | None = None
+        """In a dialer: the session it gave up on, which its `Hello` names."""
 
     @property
     def linger(self) -> float:
@@ -771,12 +775,17 @@ class Session:
         cls,
         redial: Redial,
         settings: Settings | None = None,
+        replaces: str | None = None,
     ) -> AsyncIterator[Session]:
         """A session over whatever *redial* gives for its id, again after each loss, for the life of the block.
+
+        *replaces* names a session this dialer lost and gave up on: the
+        listener ends it when this one arrives, so what it held goes at once.
 
         An error in the block comes out of it bare, not in an `ExceptionGroup`.
         """
         session = cls(secrets.token_hex(16), dialer=True, settings=settings or Settings())
+        session.replaces = replaces
         raised: Exception | None = None
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(session._dial, redial)
@@ -944,6 +953,7 @@ class Session:
                     sorted(self._finished),
                     resumed,
                     self.settings.linger,
+                    self.replaces if self.dialer else None,
                 )
             )
         )
@@ -1297,6 +1307,8 @@ class SessionServer:
             if self._handed_over:
                 # No answer: a dialer that hears none tries again, and in time reaches the successor.
                 return
+            if hello.replaces is not None and (given_up := self.sessions.get(hello.replaces)) is not None:
+                given_up._fail(SessionLost("the dialer started over"))
             session = self.sessions.get(hello.session)
             if session is None or session.failure is not None:
                 session = self.sessions[hello.session] = Session(hello.session, dialer=False, settings=self.settings)

@@ -401,6 +401,36 @@ async def _collect(channel: Channel, into: list[bytes]) -> None:
     into.extend(await read_all(channel))
 
 
+async def test_a_dialer_that_starts_over_ends_the_session_it_replaces() -> None:
+    """The old session's dialer gave up: the listener ends it at once, though its linger is 30 s."""
+    links: list[Faults] = []
+    with anyio.fail_after(3):
+        async with SessionServer.running(Settings(linger=30.0)) as server, anyio.create_task_group() as tasks:
+            first = inproc_redial(server, tasks, links)
+
+            @asynccontextmanager
+            async def once(session: str) -> AsyncIterator[Carrier]:
+                if links:
+                    raise SessionLost("the link is gone")
+                async with first(session) as carrier:
+                    yield carrier
+
+            async with Session.dialing(once) as old:
+                await (await old.open("c")).send(b"x")
+                served = await server.accept()
+                far = await served.accept()
+                assert await far.receive() == b"x"
+                links[-1].cut()
+                with pytest.raises(SessionLost):
+                    await old.wait_for_carrier(2)
+            async with Session.dialing(inproc_redial(server, tasks, links), replaces=old.ident) as new:
+                await (await new.open("c")).send(b"y")
+                with pytest.raises(SessionLost, match="started over"):
+                    await far.receive()
+                assert old.ident not in server.sessions
+            tasks.cancel_scope.cancel()
+
+
 async def test_an_error_in_the_dialing_block_comes_out_bare() -> None:
     with anyio.fail_after(2):
         async with SessionServer.running() as server, anyio.create_task_group() as tasks:
