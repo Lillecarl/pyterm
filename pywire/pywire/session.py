@@ -485,6 +485,15 @@ class ChannelBase:
         self.outbox.push(End(self.outbox.next_number))
         self._changed.fire()
 
+    async def delivered(self) -> None:
+        """Until the peer's application read everything sent here: for a program about to exit.
+
+        `SessionLost` if the session ends first.
+        """
+        while self.outbox.entries:
+            self.session._check()
+            await self._changed.wait()
+
     async def _room(self, size: int) -> None:
         """Until the outbox has room for *size* bytes. `ClosedResourceError` if the channel ends meanwhile."""
         while not self.outbox.has_room(size):

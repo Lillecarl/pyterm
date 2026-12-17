@@ -372,6 +372,35 @@ async def test_a_session_whose_dialer_vanishes_expires() -> None:
             tasks.cancel_scope.cancel()
 
 
+async def test_delivered_waits_until_the_peer_has_read_everything() -> None:
+    with anyio.fail_after(5):
+        async with a_session_over_faults(Settings()) as (sessions, links):
+            near = await sessions.dialer.open("c")
+            await near.send(b"first")
+            far = await sessions.listener.accept()
+            assert await far.receive() == b"first"
+            await near.delivered()
+            await near.send(b"unread")
+            near.close()
+            with anyio.move_on_after(0.2) as waited:
+                await near.delivered()
+            assert waited.cancelled_caught
+            links[-1].stall()
+            read: list[bytes] = []
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(lambda: _collect(far, read))
+                with anyio.move_on_after(0.2) as waited:
+                    await near.delivered()
+                assert waited.cancelled_caught
+                links[-1].resume()
+                await near.delivered()
+            assert read == [b"unread"]
+
+
+async def _collect(channel: Channel, into: list[bytes]) -> None:
+    into.extend(await read_all(channel))
+
+
 async def test_the_listener_waits_out_the_dialers_shorter_linger() -> None:
     """A dialer that names a linger of 0.2 s is forgotten after it, though the listener's own is 30 s."""
     links: list[Faults] = []
