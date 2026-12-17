@@ -12,12 +12,18 @@ class Signal:
     value, and one fire may serve several changes.
     """
 
+    __slots__ = ("_event",)
+
     def __init__(self) -> None:
-        self._event = anyio.Event()
+        # Made by the first waiter: most fires find nobody waiting, and an event costs one each.
+        self._event: anyio.Event | None = None
 
     def fire(self) -> None:
-        self._event.set()
-        self._event = anyio.Event()
+        if self._event is not None:
+            self._event.set()
+            self._event = None
 
     async def wait(self) -> None:
+        if self._event is None:
+            self._event = anyio.Event()
         await self._event.wait()
