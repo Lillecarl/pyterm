@@ -1,7 +1,7 @@
 /**
   aioquic from our fork, Lillecarl/aioquic, with the pylsqpack it needs.
 
-  pywire's WebTransport carrier takes it. Only the collection's own
+  tether's WebTransport carrier takes it. Only the collection's own
   package set does, for the reason `nix/anyio.nix` gives.
 
   nixpkgs has aioquic 1.3.0 and pylsqpack 0.3.24. aioquic 1.9.x wants

@@ -16,7 +16,7 @@
     reported `InvalidStateError` on every pymux shutdown under load
     (`test_a_target_here_names_the_pane_there`). Lillecarl/pyterm#761.
   - Closing a UNIX listener wakes a pending `accept()` (upstream #1289,
-    in 4.16.0). pywire's `SessionServer.serve_all` ends with its
+    in 4.16.0). tether's `SessionServer.serve_all` ends with its
     listener.
   - A stale UNIX socket file is removed outside the event loop thread.
 

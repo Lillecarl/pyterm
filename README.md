@@ -21,7 +21,7 @@ Each one's `main` is the export, and `archive/pre-josh/<branch>` holds every
 branch it had before.
 
 Two more directories are labs, with no repository of their own and no gate:
-`pywire`, a messaging library of lanes over any reliable transport, under a
+`tether`, a messaging library of lanes over any reliable transport, under a
 placeholder name (Lillecarl/pyterm#1108), and `zmqlab`, the ZeroMQ experiment
 it grew from (Lillecarl/pyterm#1107).
 
@@ -396,9 +396,9 @@ run needs the ptterm that this collection assembled:
     nix build --file . checks.ptkhx-ruff # its style
     nix build --file . checks.fairclock-unit # fair deadlines (FAIRCLOCK_TESTS narrows it)
     nix build --file . checks.fairclock-ruff # its style
-    nix build --file . checks.pywire-unit # lanes, kinds, calls, topics, dispatch and push over every carrier, and the handover (PYWIRE_TESTS narrows it)
-    nix build --file . checks.pywire-session # sessions over every carrier (PYWIRE_TESTS narrows it)
-    nix build --file . checks.pywire-ruff # its style
+    nix build --file . checks.tether-unit # lanes, kinds, calls, topics, dispatch and push over every carrier, and the handover (TETHER_TESTS narrows it)
+    nix build --file . checks.tether-session # sessions over every carrier (TETHER_TESTS narrows it)
+    nix build --file . checks.tether-ruff # its style
     nix build --file . checks.zmqlab-unit # the ZeroMQ lab's findings
     nix build --file . checks.zmqlab-ruff # its style
     nix build --file . checks.pymux-ai-unit # the encourager, with a model that answers from a list (PYMUX_AI_TESTS narrows it)

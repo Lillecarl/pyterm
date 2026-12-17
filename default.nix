@@ -114,7 +114,7 @@ let
     sources.ptkhx
     sources.fairclock
     sources.zmqlab
-    sources.pywire
+    sources.tether
   ];
 
   /**
@@ -148,7 +148,7 @@ let
     "ptkhx"
     "fairclock"
     "zmqlab"
-    "pywire"
+    "tether"
     "maturin"
   ];
 
@@ -215,7 +215,7 @@ let
 
     # The messaging library: streams over any reliable transport, and
     # ZeroMQ-style patterns on top. A placeholder name and no gate yet.
-    pywire = final.callPackage (sources.pywire + "/package.nix") {
+    tether = final.callPackage (sources.tether + "/package.nix") {
       inherit (ps) mkProject;
       inherit (pkgs)
         ruff
@@ -511,7 +511,7 @@ let
         ptkhx
         fairclock
         zmqlab
-        pywire
+        tether
         pymux-ai
         ;
 
@@ -677,7 +677,7 @@ rec {
 
   zmqlab = default.zmqlab;
 
-  pywire = default.pywire;
+  tether = default.tether;
 
   # pymux's AI plugins, for `pymux.withPlugins`; reached here for its checks.
   pymux-ai = default.pymux-ai;
@@ -744,9 +744,9 @@ rec {
         "pyte-roaming"
         "zmqlab-unit"
         "zmqlab-ruff"
-        "pywire-unit"
-        "pywire-session"
-        "pywire-ruff"
+        "tether-unit"
+        "tether-session"
+        "tether-ruff"
       ];
     };
   };
@@ -1010,9 +1010,9 @@ rec {
     zmqlab-unit = zmqlab.checks.unit;
     zmqlab-ruff = zmqlab.checks.ruff;
     # The messaging library. Not a gate yet: `checks.all` leaves both out.
-    pywire-unit = pywire.checks.unit;
-    pywire-session = pywire.checks.session;
-    pywire-ruff = pywire.checks.ruff;
+    tether-unit = tether.checks.unit;
+    tether-session = tether.checks.session;
+    tether-ruff = tether.checks.ruff;
     # The Claude Code encourager with a model that answers from a list.
     pymux-ai-unit = pymux-ai.checks.unit;
     pymux-ai-ruff = pymux-ai.checks.ruff;
