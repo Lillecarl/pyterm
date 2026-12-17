@@ -512,6 +512,8 @@ class ChannelBase:
         self._ending = True
         self.outbox.push(End(self.outbox.next_number))
         self._queued()
+        # A send waiting for room raises once it sees `_ending`.
+        self._changed.fire()
 
     async def delivered(self) -> None:
         """Until the peer's application read everything sent here: for a program about to exit.
@@ -542,6 +544,8 @@ class ChannelBase:
         if lane is not None and entry is not None and self._sent == number and lane.send_nowait(entry.encoded):
             self._sent = number + 1
             self.outbox.written(entry)
+            # No waiter can act on it: the pump has nothing to write, a push frees no room, and nothing went unwritten.
+            return
         self._changed.fire()
 
     async def _pump(self, lane: Lane) -> None:
