@@ -11,7 +11,9 @@ caller then cannot know whether the handler ran, and pywire never runs it
 again.
 
 Each side that answers calls runs `Calls.running`. A call to a peer that
-runs none waits until the caller cancels it or the session is lost.
+runs none waits until the caller cancels it or the session is lost. A
+call still waiting when its own side's `Calls.running` ends fails with
+`CallUnanswered`.
 """
 
 from __future__ import annotations
@@ -86,6 +88,9 @@ class Calls:
         self.session = session
         self.handlers = dict(handlers)
         self._tasks = tasks
+        self._stopped = False
+        #: The calls made here that wait for an answer.
+        self._waiting: set[anyio.CancelScope] = set()
 
     @classmethod
     @asynccontextmanager
@@ -97,23 +102,39 @@ class Calls:
             try:
                 yield calls
             finally:
+                calls._stopped = True
+                for waiting in calls._waiting:
+                    waiting.cancel()
                 tasks.cancel_scope.cancel()
 
     async def call(self, method: str, payload: bytes) -> bytes:
         """The answer of the peer's handler for *method*.
 
         `CallFailed` if the handler raised, `NoSuchMethod` if the peer has none,
-        `CallUnanswered` if the peer ended the call first, `SessionLost` if the session went first.
+        `CallUnanswered` if the peer ended the call first or `running` ended here,
+        `SessionLost` if the session went first.
         """
-        channel = await self.session.open_reserved(CALLS)
-        try:
-            await channel.send(_encode(Request(method, payload)))
-            answer = _answers.decode(await channel.receive())
-        except anyio.EndOfStream:
-            raise CallUnanswered(method, "the peer ended the call unanswered") from None
-        finally:
-            channel.close()
-            self._tasks.start_soon(_drain, channel)
+        if self._stopped:
+            raise CallUnanswered(method, "calls stopped here")
+        answer: Answer | None = None
+        with anyio.CancelScope() as waiting:
+            self._waiting.add(waiting)
+            channel = None
+            try:
+                channel = await self.session.open_reserved(CALLS)
+                await channel.send(_encode(Request(method, payload)))
+                answer = _answers.decode(await channel.receive())
+            except anyio.EndOfStream:
+                raise CallUnanswered(method, "the peer ended the call unanswered") from None
+            finally:
+                self._waiting.discard(waiting)
+                if channel is not None:
+                    channel.close()
+                    # Once `running` ended its tasks are gone: the session forgets the channel when it ends.
+                    if not self._stopped:
+                        self._tasks.start_soon(_drain, channel)
+        if answer is None:
+            raise CallUnanswered(method, "calls stopped here")
         if isinstance(answer, Failed):
             raise (NoSuchMethod if answer.failure is Failure.UNKNOWN else CallFailed)(method, answer.message)
         return answer.payload

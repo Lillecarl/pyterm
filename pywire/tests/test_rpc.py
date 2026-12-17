@@ -207,6 +207,42 @@ async def test_a_server_that_stops_answering_ends_a_running_call_unanswered() ->
                     stop.set()
 
 
+async def test_a_call_whose_own_side_stops_calling_ends_unanswered() -> None:
+    started = anyio.Event()
+
+    async def parked(payload: bytes) -> bytes:
+        started.set()
+        await anyio.sleep_forever()
+        return payload
+
+    with anyio.fail_after(10):
+        async with (
+            a_session_over("mux-inproc") as sessions,
+            Calls.running(sessions.listener, {"parked": parked}),
+            anyio.create_task_group() as tasks,
+        ):
+            stop = anyio.Event()
+            ended: list[BaseException] = []
+
+            async def call_until_stopped() -> None:
+                async with Calls.running(sessions.dialer) as calls:
+                    tasks.start_soon(caller, calls)
+                    await stop.wait()
+
+            async def caller(calls: Calls) -> None:
+                try:
+                    await calls.call("parked", b"x")
+                except CallUnanswered as unanswered:
+                    ended.append(unanswered)
+                with pytest.raises(CallUnanswered, match="calls stopped here"):
+                    await calls.call("parked", b"y")
+
+            tasks.start_soon(call_until_stopped)
+            await started.wait()
+            stop.set()
+        assert [str(each) for each in ended] == ["parked: calls stopped here"]
+
+
 async def test_parked_calls_take_jobs_and_a_cancelled_one_takes_none() -> None:
     """Work stealing: a worker's call waits for a job, and one it gave up on is never answered."""
     parked, cancelled, jobs_count = 20, 10, 10
