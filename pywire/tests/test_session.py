@@ -137,6 +137,22 @@ async def test_more_channels_at_once_than_a_carrier_queues_still_attach(carrier:
             assert sessions.dialer.carriers == 1
 
 
+async def test_a_session_says_when_its_carrier_ends() -> None:
+    with anyio.fail_after(10):
+        async with a_session_over("mux-inproc") as sessions:
+            dialer = sessions.dialer
+            await dialer.wait_for_carrier()
+            with anyio.move_on_after(0.2) as still_up:
+                await dialer.wait_for_carrier_end(1)
+            assert still_up.cancelled_caught, "the first carrier ended while it ran"
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(dialer.wait_for_carrier_end, 1)
+                await sessions.cut()
+            await dialer.wait_for_carrier(2)
+            # The first ended long ago: at once.
+            await dialer.wait_for_carrier_end(1)
+
+
 async def test_a_resume_with_more_channels_than_a_carrier_queues_attaches_them_all() -> None:
     """An `attaching` just under the carrier's 64 still holds when the peer resends every ack at the resume."""
     count = 150

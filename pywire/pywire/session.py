@@ -906,6 +906,15 @@ class Session:
             self._check()
             await self._changed.wait()
 
+    async def wait_for_carrier_end(self, number: int) -> None:
+        """Until the session's *number*-th carrier has ended: at once when it runs over another, or none.
+
+        `SessionLost` once the session failed.
+        """
+        if self.carriers == number and self._carrier is not None:
+            await self._run_done.wait()
+        self._check()
+
     async def _say_bye(self) -> None:
         """Send `Bye`, and wait for the listener to end the run in answer.
 
