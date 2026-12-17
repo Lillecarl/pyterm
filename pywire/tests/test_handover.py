@@ -17,6 +17,7 @@ from pywire.mux import Mux, Side
 from pywire.rpc import Calls, CallUnanswered
 from pywire.session import (
     Channel,
+    HandedOver,
     Handover,
     KeyedChannel,
     LossyChannel,
@@ -25,9 +26,10 @@ from pywire.session import (
     SessionServer,
     Settings,
     Update,
+    read_handover,
 )
 from pywire.signal import Signal
-from pywire.topics import Joined, Topic, Topics
+from pywire.topics import Joined, KeyedTopic, Topic, Topics
 
 
 class Succession:
@@ -225,6 +227,35 @@ async def test_a_lossy_channel_counts_what_a_handover_cost_and_still_ends() -> N
             assert len(got) + far.missed + audio.dropped == count
 
 
+async def test_a_lossy_channel_hands_over_what_it_had_not_written_and_its_drops() -> None:
+    """A stalled carrier keeps the listener's newest messages in the outbox, and drops the rest there."""
+    # Past what the pipe and the lane's window hold, so the outbox fills.
+    count, size = 400, 1000
+    with anyio.fail_after(10):
+        async with a_succession() as (succession, dialer):
+            listener = await succession.server.accept()
+            audio = await listener.open_lossy("audio", outbox=10 * size)
+            near = await dialer.accept()
+            assert isinstance(near, LossyChannel)
+            stalled = succession.links[-1]
+            stalled.stall()
+            for number in range(count):
+                await audio.send(b"%d " % (number,) + bytes(size))
+            assert audio.dropped > 0
+            listener = (await succession.hand_over()).sessions[dialer.ident]
+            stalled.cut()
+            audio = listener.channels[audio.key]
+            assert isinstance(audio, LossyChannel)
+            held = len(audio.outbox.entries)
+            assert held > 0
+            await audio.aclose()
+            numbers = [int(message.split()[0]) for message in await read_all(near)]
+            assert numbers == sorted(set(numbers))
+            assert numbers[-held:] == list(range(count - held, count))
+            assert len(numbers) + near.missed == count
+            assert audio.dropped + len(numbers) <= count
+
+
 async def test_a_receive_waiting_at_the_handover_fails_and_its_message_goes_to_the_successor() -> None:
     with anyio.fail_after(10):
         async with a_succession() as (succession, dialer), anyio.create_task_group() as tasks:
@@ -236,7 +267,7 @@ async def test_a_receive_waiting_at_the_handover_fails_and_its_message_goes_to_t
             failed = anyio.Event()
 
             async def wait_in_receive() -> None:
-                with pytest.raises(SessionLost, match="handed"):
+                with pytest.raises(HandedOver):
                     await far.receive()
                 failed.set()
 
@@ -344,7 +375,37 @@ async def test_an_ordered_subscription_rejoins_the_successors_topic() -> None:
                         assert subscription.rejoins == 1
 
 
+async def test_a_keyed_subscription_ends_at_a_handover() -> None:
+    with anyio.fail_after(10):
+        async with a_succession() as (succession, dialer), Topics.running(dialer) as topics:
+            listener = await succession.server.accept()
+            sizes = KeyedTopic("sizes")
+            await sizes.put("a", b"1")
+            async with Topics.running(listener, [sizes]), topics.subscribe_keyed("sizes") as subscription:
+                assert await subscription.receive() == Update("a", b"1")
+                await succession.hand_over()
+                with pytest.raises(anyio.EndOfStream):
+                    await subscription.receive()
+
+
+async def test_a_freeze_changes_nothing_and_reads_as_the_handover_would() -> None:
+    """The check before an exec: the successor's build reads what the server here would hand over."""
+    with anyio.fail_after(10):
+        async with a_succession() as (succession, dialer):
+            near = await dialer.open("c")
+            listener = await succession.server.accept()
+            far = ordered(await listener.accept())
+            await near.send(b"x")
+            frozen = read_handover(succession.server.freeze())
+            assert [session.ident for session in frozen.sessions] == [dialer.ident]
+            assert [channel.key for channel in frozen.sessions[0].channels] == [far.key]
+            assert await far.receive() == b"x"
+            assert listener.failure is None
+
+
 async def test_a_handover_of_another_version_is_refused() -> None:
     with pytest.raises(ValueError, match="version 99"):
         async with SessionServer.running(handover=msgspec.msgpack.encode(Handover(99, []))):
             pass
+    with pytest.raises(ValueError, match="does not decode"):
+        read_handover(b"not a handover")

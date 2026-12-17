@@ -175,7 +175,8 @@ class Handover(msgspec.Struct, frozen=True):
     """What `SessionServer.hand_over` gives its successor.
 
     Old code writes it and new code reads it, so it is the one pywire format
-    that two versions exchange: a change to it keeps every older version readable.
+    that two versions exchange. A change to it takes a new `version`, and the
+    reader of the new version still reads each older one.
     """
 
     version: int
@@ -211,6 +212,10 @@ CARRIER_ERRORS = (
 
 class SessionLost(Exception):
     """The session ended: it closed, the peer forgot it, or no carrier came back in time."""
+
+
+class HandedOver(SessionLost):
+    """The server handed the session to a successor, which serves it on: see `SessionServer.hand_over`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -929,9 +934,11 @@ class Session:
         await self._run_done.wait()
         if self._failure is not None:
             return
-        with anyio.fail_after(self.settings.hello_timeout):
-            await control.send(self._hello(resumed=self._answered))
+        answer = self._hello(resumed=self._answered)
+        # Before the send: one that fails after its bytes left still reached a dialer that then wants `resumed`.
         self._answered = True
+        with anyio.fail_after(self.settings.hello_timeout):
+            await control.send(answer)
         await self._run(carrier, control, reader, hello)
 
     async def _run(self, carrier: Carrier, control: Lane, reader: BufferedByteReceiveStream, peer: Hello) -> None:
@@ -1092,6 +1099,17 @@ class Session:
         await channel._pump(lane)
 
 
+def read_handover(handover: bytes) -> Handover:
+    """*handover*, read as `SessionServer.running` reads it. `ValueError` if this pywire cannot serve it on."""
+    try:
+        read = _handover.decode(handover)
+    except msgspec.DecodeError as error:
+        raise ValueError("a handover that does not decode: %s" % (error,)) from error
+    if read.version != HANDOVER_VERSION:
+        raise ValueError("a handover of version %d; this pywire reads %d" % (read.version, HANDOVER_VERSION))
+    return read
+
+
 async def _drain(channel: AnyChannel) -> None:
     """Read *channel* to the peer's `End`, so the session can forget it."""
     with contextlib.suppress(SessionLost, anyio.EndOfStream):
@@ -1125,9 +1143,7 @@ class SessionServer:
 
         With *handover*, from a predecessor's `hand_over`, it serves the predecessor's sessions on.
         """
-        frozen = None if handover is None else _handover.decode(handover)
-        if frozen is not None and frozen.version != HANDOVER_VERSION:
-            raise ValueError("a handover of version %d; this pywire reads %d" % (frozen.version, HANDOVER_VERSION))
+        frozen = None if handover is None else read_handover(handover)
         async with anyio.create_task_group() as tasks:
             server = cls(tasks, settings)
             if frozen is not None:
@@ -1148,8 +1164,8 @@ class SessionServer:
     def hand_over(self) -> bytes:
         """Serve no more, and say what a successor needs to serve every session on: give it to `running`.
 
-        Each session fails here, so the application here sends and receives
-        nothing more on it. Its dialer comes back to the successor and loses no
+        Each session fails here with `HandedOver`, so the application here
+        sends and receives nothing more on it. Its dialer comes back to the successor and loses no
         message: the successor resends what the peer has not acked, and the peer
         resends what the application here has not received. What the
         application here did receive, it hands over itself. In the successor,
@@ -1159,14 +1175,19 @@ class SessionServer:
 
         The channels of pywire's patterns that the application here held end in
         the successor, as if each pattern's block had exited here: a call in
-        flight ends unanswered, and a subscription ends.
+        flight ends unanswered, an ordered subscription joins again, and a
+        keyed or a lossy one ends.
         """
         self._handed_over = True
-        live = [session for session in self.sessions.values() if session.failure is None]
-        handover = Handover(HANDOVER_VERSION, [session._freeze() for session in live])
-        for session in live:
-            session._fail(SessionLost("the server handed the session over"))
-        return _encode(handover)
+        handover = self.freeze()
+        for session in self.sessions.values():
+            session._fail(HandedOver("the server handed the session over"))
+        return handover
+
+    def freeze(self) -> bytes:
+        """What `hand_over` would give now, changing nothing: to check that a successor reads it, with `read_handover`."""
+        live = [session._freeze() for session in self.sessions.values() if session.failure is None]
+        return _encode(Handover(HANDOVER_VERSION, live))
 
     def _thaw(self, handover: Handover) -> None:
         for frozen in handover.sessions:
