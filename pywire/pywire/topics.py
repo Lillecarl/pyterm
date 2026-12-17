@@ -201,7 +201,7 @@ class LossyTopic:
 
     def _join(self, subscriber: AnyChannel) -> None:
         if isinstance(subscriber, LossyChannel):
-            subscriber._hold(self.outbox)
+            subscriber.hold(self.outbox)
             self.subscribers.add(subscriber)
 
 

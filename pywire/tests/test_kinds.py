@@ -124,6 +124,53 @@ async def test_a_lossy_channel_drops_its_oldest_and_counts_each_drop(carrier: st
             await sessions.listener.wait_idle()
 
 
+async def test_a_lossy_channel_carries_both_ways_and_the_acceptor_holds_its_own_outbox(carrier: str) -> None:
+    count, padding = 2000, b"." * 1000
+    with anyio.fail_after(10):
+        async with a_session_over(carrier) as sessions:
+            near = await sessions.dialer.open_lossy("sound", outbox=4096)
+            await near.send(b"hello")
+            far = await sessions.listener.accept()
+            assert isinstance(far, LossyChannel)
+            far.hold(4096)
+            assert far.outbox.limit == 4096
+            assert await far.receive() == b"hello"
+            for number in range(count):
+                await far.send(b"%d " % (number,) + padding)
+                assert far.outbox.size <= 4096
+            await far.aclose()
+            got = numbers(await read_all(near))
+            assert got[-1] == count - 1
+            assert len(got) + near.missed == count
+            await near.aclose()
+            assert await read_all(far) == []
+
+
+async def test_a_lossy_message_does_not_wait_behind_a_large_ordered_one(carrier: str) -> None:
+    """Sound beside a window pane's frame: the small message arrives before the large one has."""
+    big = b"x" * (8 << 20)
+    with anyio.fail_after(20):
+        async with a_session_over(carrier) as sessions:
+            frames = await sessions.dialer.open("frames")
+            sound = await sessions.dialer.open_lossy("sound", outbox=4096)
+            accepted = {channel.label: channel for channel in [await sessions.listener.accept() for _ in range(2)]}
+            far_frames, far_sound = accepted["frames"], accepted["sound"]
+            assert isinstance(far_frames, Channel) and isinstance(far_sound, LossyChannel)
+            arrived: list[str] = []
+
+            async def read_frame() -> None:
+                assert await far_frames.receive() == big
+                arrived.append("frame")
+
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(read_frame)
+                await frames.send(big)
+                await sound.send(b"beep")
+                assert await far_sound.receive() == b"beep"
+                arrived.append("sound")
+            assert arrived == ["sound", "frame"]
+
+
 @pytest.mark.parametrize("seed", range(3))
 async def test_a_lossy_channel_counts_what_a_lost_carrier_took(seed: int) -> None:
     """Messages written to a carrier that then fails are not sent again; the receiver counts them missed."""
