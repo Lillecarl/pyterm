@@ -14,6 +14,7 @@ import pytest
 from pywire.carrier import Carrier
 from pywire.inproc import Faults, pipe
 from pywire.mux import Mux, Side
+from pywire.rpc import Calls, CallUnanswered
 from pywire.session import (
     Channel,
     Handover,
@@ -26,6 +27,7 @@ from pywire.session import (
     Update,
 )
 from pywire.signal import Signal
+from pywire.topics import Joined, Topic, Topics
 
 
 class Succession:
@@ -305,6 +307,41 @@ async def test_a_handed_over_session_whose_dialer_stays_away_expires() -> None:
             with pytest.raises(SessionLost, match="stayed away"):
                 await session.accept()
             assert not server.sessions
+
+
+async def test_a_call_in_flight_at_a_handover_ends_unanswered() -> None:
+    with anyio.fail_after(10):
+        async with a_succession() as (succession, dialer), Calls.running(dialer) as calls:
+            listener = await succession.server.accept()
+            entered = anyio.Event()
+
+            async def park(_payload: bytes) -> bytes:
+                entered.set()
+                await anyio.sleep_forever()
+                raise AssertionError
+
+            async with anyio.create_task_group() as tasks, Calls.running(listener, {"park": park}):
+
+                async def call() -> None:
+                    with pytest.raises(CallUnanswered):
+                        await calls.call("park", b"")
+
+                tasks.start_soon(call)
+                await entered.wait()
+                await succession.hand_over()
+
+
+async def test_an_ordered_subscription_rejoins_the_successors_topic() -> None:
+    with anyio.fail_after(10):
+        async with a_succession() as (succession, dialer), Topics.running(dialer) as topics:
+            listener = await succession.server.accept()
+            async with Topics.running(listener, [Topic("t", lambda: b"before")]):
+                async with topics.subscribe("t") as subscription:
+                    assert await subscription.receive() == Joined(b"before")
+                    listener = (await succession.hand_over()).sessions[dialer.ident]
+                    async with Topics.running(listener, [Topic("t", lambda: b"after")]):
+                        assert await subscription.receive() == Joined(b"after")
+                        assert subscription.rejoins == 1
 
 
 async def test_a_handover_of_another_version_is_refused() -> None:

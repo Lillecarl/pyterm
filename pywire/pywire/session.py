@@ -1092,6 +1092,13 @@ class Session:
         await channel._pump(lane)
 
 
+async def _drain(channel: AnyChannel) -> None:
+    """Read *channel* to the peer's `End`, so the session can forget it."""
+    with contextlib.suppress(SessionLost, anyio.EndOfStream):
+        while True:
+            await channel._next()
+
+
 class SessionServer:
     """The listener's side: each carrier that arrives starts a session or resumes one.
 
@@ -1149,6 +1156,10 @@ class SessionServer:
         `sessions` and each session's `channels` give back what it held, by
         ident and by key. A session or channel it had not accepted yet arrives
         through `accept` again.
+
+        The channels of pywire's patterns that the application here held end in
+        the successor, as if each pattern's block had exited here: a call in
+        flight ends unanswered, and a subscription ends.
         """
         self._handed_over = True
         live = [session for session in self.sessions.values() if session.failure is None]
@@ -1162,6 +1173,11 @@ class SessionServer:
             session = self.sessions[frozen.ident] = Session._thaw(frozen, self.settings)
             self._tasks.start_soon(self._expire, session)
             self._tasks.start_soon(session._offer_unaccepted)
+            for channel in session.channels.values():
+                # A pattern's state stayed with the predecessor: a call's request, say, is read and gone.
+                if channel.accepted and channel.label.startswith(RESERVED):
+                    channel._end()
+                    self._tasks.start_soon(_drain, channel)
         self._tasks.start_soon(self._offer_unaccepted, [s for s in self.sessions.values() if not s.accepted])
 
     async def _offer_unaccepted(self, sessions: list[Session]) -> None:
