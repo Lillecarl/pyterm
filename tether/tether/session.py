@@ -433,6 +433,8 @@ class ChannelBase:
         self.opener = opener
         self.accepted = opener
         """The application holds it: it opened it, or `accept` returned it."""
+        self._offered = False
+        """It waits in an accept queue, or a send to one is under way."""
         self.outbox = self._outbox(session.settings.outbox if limit is None else limit)
         self.wanted = 0
         """The number of the next message this side wants."""
@@ -1254,22 +1256,31 @@ class Session:
                 await lane.aclose()
             return
         channel = self.channels.get(attach.channel)
-        fresh = channel is None
         if channel is None:
             channel = self.channels[attach.channel] = CHANNELS[attach.kind](
                 self, attach.channel, attach.label, opener=False
             )
         channel._attach(lane, reader, wanted.get(attach.channel, 0))
-        if fresh:
-            await self._offer(channel)
+        await self._offer(channel)
         await channel._pump(lane)
 
     async def _offer(self, channel: AnyChannel) -> None:
-        """Queue a channel the peer opened for `accept`, or for `accept_reserved` if its label is reserved."""
+        """Queue a channel the peer opened for `accept`, or for `accept_reserved` if its label is reserved.
+
+        A carrier lost mid-send leaves the channel unqueued, so the next lane that attaches it offers it again.
+        """
+        if channel.accepted or channel._offered:
+            return
         reserved = channel.label.startswith(RESERVED)
         queue = self._arrived(channel.label.partition("/")[0]).send if reserved else self._accept_send
-        with contextlib.suppress(anyio.ClosedResourceError):
-            await queue.send(channel)
+        channel._offered = True
+        try:
+            with contextlib.suppress(anyio.ClosedResourceError):
+                await queue.send(channel)
+        except BaseException:
+            # A send cancelled after a receiver took the item: that receiver set `accepted` in the same step.
+            channel._offered = channel.accepted
+            raise
 
     def _freeze(self) -> FrozenSession:
         channels = [channel._freeze() for channel in self.channels.values()]
@@ -1291,7 +1302,7 @@ class Session:
 
     async def _offer_unaccepted(self) -> None:
         """Queue again, in the order they came, the channels the predecessor's application never accepted."""
-        for channel in [channel for channel in self.channels.values() if not channel.accepted]:
+        for channel in list(self.channels.values()):
             await self._offer(channel)
 
     async def _attach_opened(self, carrier: Carrier, channel: AnyChannel, peer_wants: int) -> None:

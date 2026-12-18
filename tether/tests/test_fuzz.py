@@ -1,0 +1,149 @@
+"""Every kind of channel at once, opened by both sides at random moments, while either side cuts the carrier."""
+
+from __future__ import annotations
+
+import random
+
+import anyio
+import anyio.abc
+import pytest
+from test_kinds import numbers, read_updates
+from test_session import Sessions, a_session_over, expected, numbered, read_all
+
+from tether.session import Channel, KeyedChannel, LossyChannel, Session
+
+FUZZED = ["mux-inproc", "mux-unix", "mux-tcp", "sockets-unix"]
+COUNT, KEYS, ROUNDS = 400, ["a", "b", "c"], 200
+
+type Any3 = Channel | KeyedChannel | LossyChannel
+
+
+async def keyed(channel: KeyedChannel, chooser: random.Random) -> None:
+    for number in range(ROUNDS):
+        for key in KEYS:
+            await channel.put(key, b"%d" % (number,))
+        if chooser.random() < 0.1:
+            await anyio.sleep(0)
+    await channel.aclose()
+
+
+async def lossy(channel: LossyChannel) -> None:
+    for number in range(COUNT):
+        await channel.send(b"%d " % (number,) + b"." * 200)
+        if number % 40 == 0:
+            await anyio.sleep(0.0005)
+    await channel.aclose()
+
+
+class Run:
+    def __init__(self, sessions: Sessions, chooser: random.Random) -> None:
+        self.sessions = sessions
+        self.chooser = chooser
+        self.seen: dict[str, Any3] = {}
+        self.ordered: dict[str, list[bytes]] = {}
+        self.kept: dict[str, dict[str, bytes | None]] = {}
+        self.lost: dict[str, tuple[list[int], int]] = {}
+
+    def dump(self) -> None:
+        for name, channel in self.seen.items():
+            done = name in self.ordered or name in self.kept or name in self.lost
+            print(
+                "DUMP %s %s %s wanted=%d sent=%d next=%d low=%d entries=%s lane=%s ending=%s ended=%s done=%s"
+                % (
+                    name,
+                    "read" if done else "UNREAD",
+                    type(channel).__name__,
+                    channel.wanted,
+                    channel._sent,
+                    channel.outbox.next_number,
+                    channel.outbox.low,
+                    sorted(channel.outbox.entries)[:5],
+                    channel._lane is not None,
+                    channel._ending,
+                    channel._ended,
+                    channel._done,
+                )
+            )
+        for session in (self.sessions.dialer, self.sessions.listener):
+            print(
+                "DUMP session carriers=%d failure=%r wanted=%r" % (session.carriers, session.failure, session._wanted())
+            )
+
+    async def read(self, channel: Any3, where: str) -> None:
+        name = f"{where}:{channel.label}"
+        self.seen[name] = channel
+        if isinstance(channel, KeyedChannel):
+            self.kept[name] = dict(await read_updates(channel))
+        elif isinstance(channel, LossyChannel):
+            self.lost[name] = (numbers(await read_all(channel)), channel.missed)
+        else:
+            self.ordered[name] = await read_all(channel)
+
+    async def write(self, channel: Any3) -> None:
+        if isinstance(channel, KeyedChannel):
+            await keyed(channel, self.chooser)
+        elif isinstance(channel, LossyChannel):
+            await lossy(channel)
+        else:
+            await numbered(channel, COUNT)
+
+    async def open_one(self, tasks: anyio.abc.TaskGroup, opener: Session, kind: int, label: str) -> None:
+        if kind == 0:
+            channel: Any3 = await opener.open(label)
+        elif kind == 1:
+            channel = await opener.open_keyed(label)
+        else:
+            channel = await opener.open_lossy(label, outbox=8192)
+        tasks.start_soon(self.write, channel)
+        tasks.start_soon(self.read, channel, "opener")
+
+    async def accept_all(self, tasks: anyio.abc.TaskGroup, acceptor: Session, count: int) -> None:
+        for _ in range(count):
+            channel = await acceptor.accept()
+            tasks.start_soon(self.write, channel)
+            tasks.start_soon(self.read, channel, "acceptor")
+
+    async def cutter(self) -> None:
+        for _ in range(6):
+            await anyio.sleep(self.chooser.uniform(0.002, 0.03))
+            await self.sessions.cut(self.chooser.choice(["dialer", "listener"]))
+
+    async def run(self, plan: list[tuple[str, int, str]]) -> None:
+        by_side = {side: sum(1 for opener, _, _ in plan if opener == side) for side in ("dialer", "listener")}
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(self.accept_all, tasks, self.sessions.listener, by_side["dialer"])
+            tasks.start_soon(self.accept_all, tasks, self.sessions.dialer, by_side["listener"])
+            tasks.start_soon(self.cutter)
+            for side, kind, label in plan:
+                await anyio.sleep(self.chooser.uniform(0, 0.01))
+                opener = self.sessions.dialer if side == "dialer" else self.sessions.listener
+                await self.open_one(tasks, opener, kind, label)
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("carrier", FUZZED)
+async def test_every_kind_of_channel_survives_cuts_from_either_side(carrier: str, seed: int) -> None:
+    chooser = random.Random(seed)
+    plan = [(chooser.choice(["dialer", "listener"]), index % 3, f"c{index}") for index in range(9)]
+    with anyio.fail_after(30):
+        async with a_session_over(carrier) as sessions:
+            await sessions.dialer.wait_for_carrier()
+            run = Run(sessions, chooser)
+            with anyio.move_on_after(20) as stuck:
+                await run.run(plan)
+            if stuck.cancelled_caught:
+                run.dump()
+                pytest.fail("stuck")
+            for name, got in run.ordered.items():
+                assert got == expected(COUNT), name
+            for name, values in run.kept.items():
+                assert values == {key: b"%d" % (ROUNDS - 1,) for key in KEYS}, name
+            for name, (got, missed) in run.lost.items():
+                assert got == sorted(got), name
+                assert len(set(got)) == len(got), name
+                # The newest may have gone to a carrier that then failed: missed, not resent.
+                assert len(got) + missed == COUNT, name
+            assert len(run.ordered) + len(run.kept) + len(run.lost) == 2 * len(plan)
+            assert sessions.dialer.carriers > 1
+            await sessions.dialer.wait_idle()
+            await sessions.listener.wait_idle()
