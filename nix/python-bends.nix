@@ -192,24 +192,14 @@ pyFinal: pyPrev: {
     ];
   });
 
-  # Bumped: the snapshot's 4.14.2 fails its TLS connectable
-  # tests on 3.15 (`server_hostname can only be specified in
-  # client mode`) and one lock cancellation test; 4.15.1 is
-  # the latest release. Its own TLS tests still fail there --
-  # 3.15 hardened the server side against a hostname -- and a
-  # handful of others trip over unraisable-exception warnings
-  # 3.15 emits where 3.14 stayed silent. None of it is the
-  # paths the collection drives (anyio's own loop, no TLS
-  # server here), so the failing tests are skipped.
-  # `test_sourceless_install` shells out to pip, which cannot
-  # fetch an isolated build backend in the sandbox.
-  anyio = pyPrev.anyio.overridePythonAttrs (old: rec {
-    version = "4.15.1";
-    src = fetchPypi {
-      pname = "anyio";
-      inherit version;
-      hash = "sha256-nygwYBjL1tMp5ko21YJW7f923Zlv5CO8lXMm5Xi4KpQ=";
-    };
+  # anyio's own TLS tests fail on 3.15 -- 3.15 hardened the server side against a
+  # hostname -- and a handful of others trip over
+  # unraisable-exception warnings 3.15 emits where 3.14 stayed
+  # silent. None of it is the paths the collection drives
+  # (anyio's own loop, no TLS server here), so the failing tests
+  # are skipped. `test_sourceless_install` shells out to pip,
+  # which cannot fetch an isolated build backend in the sandbox.
+  anyio = pyPrev.anyio.overridePythonAttrs (old: {
     disabledTests = (old.disabledTests or [ ]) ++ [
       "test_tls_connectable"
       "test_receive_invalid_max_bytes"

@@ -1,0 +1,38 @@
+# A lab, not a source: a fake pymux that holds only the messaging between
+# clients, servers and linked servers, to learn whether ZeroMQ carries it.
+# It has no repository of its own, so the export leaves it out (it has no
+# flake.nix), and `checks.all` does not gate on it.
+[project]
+name = "zmqlab"
+version = "0.1"
+description = "A fake pymux that holds only its messaging, on ZeroMQ."
+requires-python = ">=3.14"
+dependencies = ["anyio", "apsw", "pyzmq"]
+
+[project.optional-dependencies]
+test = ["asyncssh", "pytest"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["zmqlab"]
+
+[tool.pytest.ini_options]
+pythonpath = ["tests"]
+testpaths = ["tests"]
+anyio_mode = "auto"
+# Every test has a deadline of its own; this one catches a hang that slips past.
+faulthandler_timeout = 60
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["ASYNC220", "ASYNC221", "ASYNC222", "B", "E713", "E731", "F", "I001", "RUF", "SIM105", "SIM108", "UP"]
+# The collection keeps `%` (pyterm's `ruff.toml` says why).
+ignore = ["UP031"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["zmqlab"]

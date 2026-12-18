@@ -20,6 +20,10 @@ inputs:
   deferimport = ../deferimport;
   ptkhx = ../ptkhx;
   fairclock = ../fairclock;
+  # A lab, with no repository of its own: no flake.nix, so the export leaves it out.
+  zmqlab = ../zmqlab;
+  # The messaging library, under a placeholder name and with no repository yet.
+  tether = ../tether;
   # flake-compatish gives an overridden input's outPath as a path, which
   # copies the checkout into the store, and a pinned one as a store path.
   prompt-toolkit = inputs.prompt-toolkit.outPath;

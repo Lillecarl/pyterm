@@ -113,6 +113,8 @@ let
     sources.deferimport
     sources.ptkhx
     sources.fairclock
+    sources.zmqlab
+    sources.tether
   ];
 
   /**
@@ -145,6 +147,8 @@ let
     "deferimport"
     "ptkhx"
     "fairclock"
+    "zmqlab"
+    "tether"
     "maturin"
   ];
 
@@ -178,6 +182,13 @@ let
     for the one it was handed.
   */
   overlay = final: _prev: {
+    # anyio from our fork, in this set alone: `nix/anyio.nix` says why.
+    anyio = ps.lift final.python (pkgs.callPackage ./nix/anyio.nix { } final.python);
+
+    # aioquic from our fork, and the pylsqpack it needs: `nix/aioquic.nix` says why.
+    aioquic = ps.lift final.python (pkgs.callPackage ./nix/aioquic.nix { } final.python).aioquic;
+    pylsqpack = ps.lift final.python (pkgs.callPackage ./nix/aioquic.nix { } final.python).pylsqpack;
+
     # The test equipment the collection's suites share: the seats, the
     # drivers, the budgets. It takes the floor the widgets take and never
     # a layer above it, so every repository's checks can take it as an
@@ -193,6 +204,25 @@ let
     fairclock = final.callPackage (sources.fairclock + "/package.nix") {
       inherit (ps) mkProject;
       inherit (pkgs) ruff;
+    };
+
+    # A lab: a fake pymux that holds only its messaging, on ZeroMQ. No
+    # repository of its own and no gate.
+    zmqlab = final.callPackage (sources.zmqlab + "/package.nix") {
+      inherit (ps) mkProject;
+      inherit (pkgs) ruff openssh nss_wrapper;
+    };
+
+    # The messaging library: streams over any reliable transport, and
+    # ZeroMQ-style patterns on top. A placeholder name and no gate yet.
+    tether = final.callPackage (sources.tether + "/package.nix") {
+      inherit (ps) mkProject;
+      inherit (pkgs)
+        ruff
+        openssh
+        nss_wrapper
+        nginx
+        ;
     };
 
     # Plain imports made lazy at import time. The standard library alone,
@@ -480,6 +510,8 @@ let
         deferimport
         ptkhx
         fairclock
+        zmqlab
+        tether
         pymux-ai
         ;
 
@@ -643,6 +675,10 @@ rec {
 
   fairclock = default.fairclock;
 
+  zmqlab = default.zmqlab;
+
+  tether = default.tether;
+
   # pymux's AI plugins, for `pymux.withPlugins`; reached here for its checks.
   pymux-ai = default.pymux-ai;
 
@@ -706,6 +742,11 @@ rec {
         "pymux-theme-pictures"
         "pymux-wire"
         "pyte-roaming"
+        "zmqlab-unit"
+        "zmqlab-ruff"
+        "tether-unit"
+        "tether-session"
+        "tether-ruff"
       ];
     };
   };
@@ -965,6 +1006,13 @@ rec {
     # Fair deadlines on every front end, on an idle machine and a crowded CPU.
     fairclock-unit = fairclock.checks.unit;
     fairclock-ruff = fairclock.checks.ruff;
+    # The ZeroMQ lab. Not a gate: `checks.all` leaves both out.
+    zmqlab-unit = zmqlab.checks.unit;
+    zmqlab-ruff = zmqlab.checks.ruff;
+    # The messaging library. Not a gate yet: `checks.all` leaves both out.
+    tether-unit = tether.checks.unit;
+    tether-session = tether.checks.session;
+    tether-ruff = tether.checks.ruff;
     # The Claude Code encourager with a model that answers from a list.
     pymux-ai-unit = pymux-ai.checks.unit;
     pymux-ai-ruff = pymux-ai.checks.ruff;
