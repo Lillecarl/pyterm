@@ -845,8 +845,18 @@ class Session:
         """
         channel.close()
         self._abandoned.add(channel)
-        if self._run_tasks is not None:
-            self._run_tasks.start_soon(self._read_abandoned, channel)
+        if (tasks := self._live_run_tasks()) is not None:
+            tasks.start_soon(self._read_abandoned, channel)
+
+    def _live_run_tasks(self) -> anyio.abc.TaskGroup | None:
+        """The current run's task group, unless the run was ended: the next run starts what this one would have.
+
+        A task started in an ended run is never cancelled: anyio stops delivering a cancel once every task it
+        reached is done, and the run's group then waits for the newcomer for ever.
+        """
+        if self._run_scope is None or self._run_scope.cancel_called:
+            return None
+        return self._run_tasks
 
     async def _read_abandoned(self, channel: AnyChannel) -> None:
         with contextlib.suppress(SessionLost, anyio.EndOfStream):
@@ -947,8 +957,8 @@ class Session:
         self._check()
         self.channels[channel.key] = channel
         # No await from the line above to here: `_run` attaches the channels it finds, this the rest.
-        if self._run_tasks is not None and self._carrier is not None:
-            self._run_tasks.start_soon(self._guarded, self._attach_opened, self._carrier, channel, 0)
+        if (tasks := self._live_run_tasks()) is not None and self._carrier is not None:
+            tasks.start_soon(self._guarded, self._attach_opened, self._carrier, channel, 0)
         # Shielded: a cancel here would leave a channel in `channels` that nobody holds.
         await anyio.lowlevel.cancel_shielded_checkpoint()
         return channel
