@@ -1,15 +1,18 @@
-"""Every kind of channel at once, opened by both sides at random moments, while either side cuts the carrier."""
+"""Channels and calls at random moments from both sides, while either side cuts the carrier."""
 
 from __future__ import annotations
 
 import random
+from collections import Counter
 
 import anyio
 import anyio.abc
 import pytest
 from test_kinds import numbers, read_updates
+from test_rpc import leave_nothing_behind
 from test_session import Sessions, a_session_over, expected, numbered, read_all
 
+from tether.rpc import Calls
 from tether.session import Channel, KeyedChannel, LossyChannel, Session
 
 FUZZED = ["mux-inproc", "mux-unix", "mux-tcp", "sockets-unix"]
@@ -35,6 +38,35 @@ async def lossy(channel: LossyChannel) -> None:
     await channel.aclose()
 
 
+def described(channel: Any3) -> str:
+    """What a test that hangs needs to know of *channel*."""
+    return "%s %s %r wanted=%d sent=%d next=%d low=%d entries=%s lane=%s ending=%s ended=%s done=%s accepted=%s" % (
+        type(channel).__name__,
+        channel.key,
+        channel.label,
+        channel.wanted,
+        channel._sent,
+        channel.outbox.next_number,
+        channel.outbox.low,
+        sorted(channel.outbox.entries)[:5],
+        channel._lane is not None,
+        channel._ending,
+        channel._ended,
+        channel._done,
+        channel.accepted,
+    )
+
+
+def dump_sessions(sessions: Sessions) -> None:
+    for side, session in (("dialer", sessions.dialer), ("listener", sessions.listener)):
+        print(
+            "DUMP %s carriers=%d failure=%r finished=%r abandoned=%d"
+            % (side, session.carriers, session.failure, sorted(session._finished), len(session._abandoned))
+        )
+        for channel in session.channels.values():
+            print("DUMP %s %s" % (side, described(channel)))
+
+
 class Run:
     def __init__(self, sessions: Sessions, chooser: random.Random) -> None:
         self.sessions = sessions
@@ -47,27 +79,8 @@ class Run:
     def dump(self) -> None:
         for name, channel in self.seen.items():
             done = name in self.ordered or name in self.kept or name in self.lost
-            print(
-                "DUMP %s %s %s wanted=%d sent=%d next=%d low=%d entries=%s lane=%s ending=%s ended=%s done=%s"
-                % (
-                    name,
-                    "read" if done else "UNREAD",
-                    type(channel).__name__,
-                    channel.wanted,
-                    channel._sent,
-                    channel.outbox.next_number,
-                    channel.outbox.low,
-                    sorted(channel.outbox.entries)[:5],
-                    channel._lane is not None,
-                    channel._ending,
-                    channel._ended,
-                    channel._done,
-                )
-            )
-        for session in (self.sessions.dialer, self.sessions.listener):
-            print(
-                "DUMP session carriers=%d failure=%r wanted=%r" % (session.carriers, session.failure, session._wanted())
-            )
+            print("DUMP", name, "read" if done else "UNREAD", described(channel))
+        dump_sessions(self.sessions)
 
     async def read(self, channel: Any3, where: str) -> None:
         name = f"{where}:{channel.label}"
@@ -147,3 +160,61 @@ async def test_every_kind_of_channel_survives_cuts_from_either_side(carrier: str
             assert sessions.dialer.carriers > 1
             await sessions.dialer.wait_idle()
             await sessions.listener.wait_idle()
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("carrier", FUZZED)
+async def test_calls_both_ways_run_each_handler_at_most_once_across_cuts(carrier: str, seed: int) -> None:
+    """Every call that is not cancelled returns its own answer, and its handler ran exactly once."""
+    chooser = random.Random(seed)
+    runs: Counter[bytes] = Counter()
+
+    async def handler(payload: bytes) -> bytes:
+        runs[payload] += 1
+        await anyio.sleep(chooser.uniform(0, 0.005))
+        return payload[::-1]
+
+    answered: set[bytes] = set()
+    with anyio.fail_after(30):
+        async with (
+            a_session_over(carrier) as sessions,
+            Calls.running(sessions.listener, {"work": handler}) as listener_calls,
+            Calls.running(sessions.dialer, {"work": handler}) as dialer_calls,
+        ):
+            await sessions.dialer.wait_for_carrier()
+
+            async def call(calls: Calls, payload: bytes, cancel_after: float | None) -> None:
+                if cancel_after is None:
+                    assert await calls.call("work", payload) == payload[::-1]
+                    answered.add(payload)
+                    return
+                with anyio.move_on_after(cancel_after):
+                    if await calls.call("work", payload) == payload[::-1]:
+                        answered.add(payload)
+
+            async def cutter() -> None:
+                for _ in range(6):
+                    await anyio.sleep(chooser.uniform(0.002, 0.03))
+                    await sessions.cut(chooser.choice(["dialer", "listener"]))
+
+            kept: set[bytes] = set()
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(cutter)
+                for number in range(300):
+                    calls = dialer_calls if chooser.random() < 0.5 else listener_calls
+                    payload = b"call-%d" % (number,)
+                    cancel_after = chooser.uniform(0, 0.01) if chooser.random() < 0.2 else None
+                    if cancel_after is None:
+                        kept.add(payload)
+                    tasks.start_soon(call, calls, payload, cancel_after)
+                    if number % 20 == 0:
+                        await anyio.sleep(chooser.uniform(0, 0.005))
+            assert kept <= answered
+            assert all(runs[payload] == 1 for payload in kept), {p: runs[p] for p in kept if runs[p] != 1}
+            assert max(runs.values()) == 1
+            assert sessions.dialer.carriers > 1
+            with anyio.move_on_after(10) as stuck:
+                await leave_nothing_behind(sessions)
+            if stuck.cancelled_caught:
+                dump_sessions(sessions)
+                pytest.fail("left channels behind")

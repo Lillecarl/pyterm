@@ -1140,7 +1140,6 @@ class Session:
     async def _run(self, carrier: Carrier, control: Lane, reader: BufferedByteReceiveStream, peer: Hello) -> None:
         """Serve the channels over *carrier* until it fails."""
         wanted = peer.wanted
-        self._finished = {key for key in self._finished if key in wanted}
         self._untaken, self._took = set(), []
         self._run_done = anyio.Event()
         try:
@@ -1152,6 +1151,8 @@ class Session:
                         await channel._acked(channel.outbox.next_number)
                     else:
                         await channel._acked(wanted.get(channel.key, 0))
+                # After the loop: a channel it just forgot is one the peer finished, so no `Forgot` comes for it.
+                self._finished = {key for key in self._finished if key in wanted}
                 async with anyio.create_task_group() as tasks:
                     tasks.start_soon(self._guarded, self._read_control, reader, self._silence_timeout(peer.heartbeat))
                     tasks.start_soon(self._guarded, self._write_control, control)
