@@ -30,7 +30,6 @@ import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
-from enum import StrEnum
 from typing import ClassVar, NamedTuple, cast
 
 import anyio
@@ -41,15 +40,32 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from tether.carrier import Arrivals, Carrier, Lane
-from tether.framing import FramingError, frame, read_message
-from tether.mux import SESSION_HEADER, Headers
+from tether.framing import read_message
+from tether.mux import SESSION_HEADER
 from tether.signal import Signal
-
-RESERVED = "~"
-"""Labels that start with this belong to tether: `Session.accept` never returns their channels."""
-
-CONTROL = RESERVED + "control"
-"""The label of a carrier's control lane."""
+from tether.wire import (
+    CONTROL,
+    RESERVED,
+    Ack,
+    Attach,
+    Away,
+    Bye,
+    ControlMessage,
+    Data,
+    End,
+    Forgot,
+    FramingError,
+    Headers,
+    Hello,
+    Kind,
+    Ping,
+    Put,
+    Took,
+    control_decoder,
+    encode,
+    frame,
+    lane_decoder,
+)
 
 Redial = Callable[[str], AbstractAsyncContextManager[Carrier]]
 """Opens one carrier for the session named by its argument. See `affinity`.
@@ -68,87 +84,6 @@ def affinity(session: str) -> Headers:
     that does not know the session, and the session is lost.
     """
     return [(SESSION_HEADER, session.encode())]
-
-
-class Hello(msgspec.Struct, frozen=True, tag="hello"):
-    session: str
-    wanted: dict[str, int]
-    """Per channel this side knows, the number of the next message it wants."""
-    heartbeat: float
-    """This side's `Settings.heartbeat`: the peer's silence timeout scales to it."""
-    finished: list[str] = []
-    """Channels this side has done with: both `End`s went through."""
-    resumed: bool = False
-    """In the listener's answer: it knew the session already."""
-    linger: float | None = None
-    """This side's `Settings.linger`. A listener waits for a dialer that went away for this long, at most its own."""
-    replaces: str | None = None
-    """A session this dialer gave up on: the listener ends it at once, rather than wait out its linger."""
-
-
-class Ack(msgspec.Struct, frozen=True, tag="ack"):
-    channel: str
-    wanted: int
-
-
-class Forgot(msgspec.Struct, frozen=True, tag="forgot"):
-    """This side is done with a channel: the peer need not keep refusing it."""
-
-    channel: str
-
-
-class Took(msgspec.Struct, frozen=True, tag="took"):
-    """This side took the lane the peer opened for a channel: see `Settings.attaching`."""
-
-    channel: str
-
-
-class Ping(msgspec.Struct, frozen=True, tag="ping"):
-    """Sent on a control lane that had nothing else to carry for a heartbeat."""
-
-
-class Bye(msgspec.Struct, frozen=True, tag="bye"):
-    """The dialer closed the session: the listener need not wait for it to come back."""
-
-
-class Away(msgspec.Struct, frozen=True, tag="away"):
-    """The listener hands the session to a successor: the dialer waits for its next carrier this long, past its linger."""
-
-    seconds: float
-
-
-class Kind(StrEnum):
-    """What a channel does when its peer is slow. Both directions of a channel share it."""
-
-    ORDERED = "ordered"
-    """Every message arrives, in order: a full outbox makes `send` wait."""
-    KEYED = "keyed"
-    """The newest value per key: a new value takes the place of the unacked one."""
-    LOSSY = "lossy"
-    """The newest messages: a full outbox drops its oldest unsent message."""
-
-
-class Attach(msgspec.Struct, frozen=True, tag="attach"):
-    channel: str
-    label: str
-    kind: Kind = Kind.ORDERED
-
-
-class Data(msgspec.Struct, frozen=True, tag="data"):
-    number: int
-    payload: bytes
-
-
-class Put(msgspec.Struct, frozen=True, tag="put"):
-    """A keyed channel's value for *key*; None says the key is gone."""
-
-    number: int
-    key: str
-    payload: bytes | None
-
-
-class End(msgspec.Struct, frozen=True, tag="end"):
-    number: int
 
 
 HANDOVER_VERSION = 1
@@ -200,12 +135,6 @@ class Handover(msgspec.Struct, frozen=True):
     sessions: list[FrozenSession]
 
 
-type ControlMessage = Hello | Ack | Forgot | Took | Ping | Bye | Away
-type LaneMessage = Attach | Data | Put | End
-
-_encode = msgspec.msgpack.Encoder().encode
-_control = msgspec.msgpack.Decoder(ControlMessage)
-_lane = msgspec.msgpack.Decoder(LaneMessage)
 _handover = msgspec.msgpack.Decoder(Handover)
 
 ENVELOPE = 64
@@ -308,7 +237,7 @@ class Outbox:
         return not self.entries or self.size + size <= self.limit
 
     def push(self, message: Data | Put | End, key: str | None = None) -> None:
-        encoded = frame(_encode(message))
+        encoded = frame(encode(message))
         self.entries[self.next_number] = Entry(self.next_number, encoded, key, isinstance(message, End))
         self.next_number += 1
         self.size += len(encoded)
@@ -387,7 +316,7 @@ class LossyOutbox(Outbox):
 
     def push(self, message: Data | Put | End, key: str | None = None) -> None:
         if not isinstance(message, End):
-            incoming = len(frame(_encode(message)))
+            incoming = len(frame(encode(message)))
             while self.entries and self.size + incoming > self.limit:
                 oldest = next(iter(self.entries.values()))
                 if oldest.final:
@@ -472,7 +401,7 @@ class ChannelBase:
                     continue
                 try:
                     encoded = await read_message(reader, self.session.settings.message_limit)
-                    message = _lane.decode(encoded)
+                    message = lane_decoder.decode(encoded)
                     if not isinstance(message, (self._carries, End)) or (
                         message.number > self.wanted and not self._gaps
                     ):
@@ -1066,7 +995,7 @@ class Session:
 
     def _hello(self, *, resumed: bool = False) -> bytes:
         return frame(
-            _encode(
+            encode(
                 Hello(
                     self.ident,
                     self._wanted(),
@@ -1094,7 +1023,7 @@ class Session:
                     reader = BufferedByteReceiveStream(control)
                     with anyio.fail_after(self.settings.hello_timeout):
                         await control.send(self._hello())
-                        answer = _control.decode(await read_message(reader, self.settings.message_limit))
+                        answer = control_decoder.decode(await read_message(reader, self.settings.message_limit))
                     if not isinstance(answer, Hello) or answer.session != self.ident:
                         raise FramingError("the listener answered %r" % (answer,))
                     if self.carriers and not answer.resumed:
@@ -1181,7 +1110,7 @@ class Session:
         with anyio.CancelScope() as silence:
             while True:
                 silence.deadline = anyio.current_time() + timeout
-                message = _control.decode(await read_message(reader, self.settings.message_limit))
+                message = control_decoder.decode(await read_message(reader, self.settings.message_limit))
                 if isinstance(message, Ping):
                     continue
                 if isinstance(message, Bye):
@@ -1224,7 +1153,7 @@ class Session:
                     while self._only_acks_wait():
                         await self._acks_due.wait()
             if self._closing:
-                await control.send(frame(_encode(Bye())))
+                await control.send(frame(encode(Bye())))
                 await anyio.sleep_forever()
             acks, self._acks = self._acks, {}
             self._unacked = 0
@@ -1237,7 +1166,7 @@ class Session:
                 *(Forgot(key) for key in forgot),
                 *([Away(away)] if away is not None else []),
             ] or [Ping()]
-            encoded = b"".join(frame(_encode(message)) for message in messages)
+            encoded = b"".join(frame(encode(message)) for message in messages)
             # Without the checkpoint an ack joins the reply its message caused, in one write to the link.
             if not control.send_nowait(encoded):
                 await control.send(encoded)
@@ -1253,7 +1182,7 @@ class Session:
         reader = BufferedByteReceiveStream(lane)
         try:
             with anyio.fail_after(self.settings.hello_timeout):
-                attach = _lane.decode(await read_message(reader, self.settings.message_limit))
+                attach = lane_decoder.decode(await read_message(reader, self.settings.message_limit))
             if not isinstance(attach, Attach):
                 raise FramingError("a lane began with %r" % (attach,))
         except CARRIER_ERRORS:
@@ -1323,7 +1252,7 @@ class Session:
             return
         self._untaken.add(channel.key)
         lane = await carrier.open(channel.key)
-        await lane.send(frame(_encode(Attach(channel.key, channel.label, channel.kind))))
+        await lane.send(frame(encode(Attach(channel.key, channel.label, channel.kind))))
         channel._attach(lane, BufferedByteReceiveStream(lane), peer_wants)
         await channel._pump(lane)
 
@@ -1431,7 +1360,7 @@ class SessionServer:
     def freeze(self) -> bytes:
         """What `hand_over` would give now, changing nothing: to check that a successor reads it, with `read_handover`."""
         live = [session._freeze() for session in self.sessions.values() if session.failure is None]
-        return _encode(Handover(HANDOVER_VERSION, live))
+        return encode(Handover(HANDOVER_VERSION, live))
 
     def _thaw(self, handover: Handover) -> None:
         for frozen in handover.sessions:
@@ -1471,7 +1400,7 @@ class SessionServer:
             with anyio.fail_after(self.settings.hello_timeout):
                 control = await carrier.accept()
                 reader = BufferedByteReceiveStream(control)
-                hello = _control.decode(await read_message(reader, self.settings.message_limit))
+                hello = control_decoder.decode(await read_message(reader, self.settings.message_limit))
             if not isinstance(hello, Hello) or control.label != CONTROL:
                 raise FramingError("a carrier began with %r" % (hello,))
             if self._handed_over:

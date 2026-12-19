@@ -12,10 +12,9 @@ import pytest
 from test_websocket import _to_the_end, a_raw_client
 
 from tether import edge, websocket
-from tether.framing import frame
-from tether.mux import Headers
 from tether.tunnel import TunnelServer
 from tether.websocket import WebSocketServer
+from tether.wire import Headers, frame
 
 
 async def _a_socket_pair() -> tuple[anyio.abc.UNIXSocketStream, anyio.abc.UNIXSocketStream]:

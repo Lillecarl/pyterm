@@ -18,10 +18,9 @@ from aioquic.quic.packet import QuicPacketType, QuicProtocolVersion, pull_quic_h
 from conftest import a_webtransport_server, quic_client
 
 from tether import quic, webtransport
-from tether.framing import frame
-from tether.mux import Headers
 from tether.quic import QuicLane
 from tether.webtransport import Greeting, Settings, Transport
+from tether.wire import Headers, frame
 
 
 @asynccontextmanager

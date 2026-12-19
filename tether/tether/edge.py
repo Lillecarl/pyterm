@@ -22,10 +22,11 @@ import anyio
 import anyio.abc
 from anyio.streams.buffered import BufferedByteReceiveStream
 
-from tether.framing import FramingError, frame, read_message
-from tether.mux import LINK_ERRORS, SESSION_HEADER, Headers, Mux, RequestAttribute, Side
+from tether.framing import read_message
+from tether.mux import LINK_ERRORS, SESSION_HEADER, Mux, RequestAttribute, Side
 from tether.signal import Signal
 from tether.tunnel import MAX_MESSAGE, OUTER, TUNNEL, MessageServer
+from tether.wire import FramingError, Headers, frame
 
 OPEN_WAIT: Final = 10.0
 """How long a carrier waits for its upstream stream to open before the edge closes it."""

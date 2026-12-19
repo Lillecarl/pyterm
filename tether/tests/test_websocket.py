@@ -28,9 +28,9 @@ from wsproto.events import (
 )
 
 from tether import websocket
-from tether.framing import frame
 from tether.tunnel import Messages
 from tether.websocket import WebSocket, WebSocketServer
+from tether.wire import frame
 
 
 async def _to_the_end(link: anyio.abc.ByteStream) -> bytes:

@@ -31,7 +31,8 @@ import msgspec
 from anyio.streams.buffered import BufferedByteStream
 
 from tether.carrier import Lane
-from tether.framing import FramingError, frame, read_message
+from tether.framing import read_message
+from tether.wire import FramingError, frame
 
 
 class Announce(msgspec.Struct, frozen=True, tag="announce"):

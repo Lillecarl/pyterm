@@ -51,8 +51,9 @@ from aioquic.quic.packet import (
 from aioquic.quic.retry import QuicRetryTokenHandler
 
 from tether.carrier import Lane
-from tether.mux import LINK_ERRORS, Headers
+from tether.mux import LINK_ERRORS
 from tether.signal import Signal
+from tether.wire import Headers
 
 Send = Callable[[bytes, NetworkAddress], Awaitable[None]]
 

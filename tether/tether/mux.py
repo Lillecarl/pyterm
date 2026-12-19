@@ -37,11 +37,11 @@ import enum
 import os
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Final
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 import anyio
 import anyio.abc
@@ -56,6 +56,7 @@ from h2.errors import ErrorCodes
 
 from tether.carrier import Lane
 from tether.signal import Signal
+from tether.wire import CONTENT_TYPE, Headers, decode_label, encode_label, request
 
 LINK_ERRORS: Final = (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError, OSError)
 
@@ -65,7 +66,6 @@ MAX_WINDOW: Final = 2**31 - 1
 DEFAULT_WINDOW: Final = 65535
 """The window HTTP/2 starts every connection and stream with."""
 
-CONTENT_TYPE: Final = (b"content-type", b"application/grpc")
 OPENED: Final = [(b":status", b"200"), CONTENT_TYPE]
 FINISHED: Final = [(b"grpc-status", b"0")]
 SPARE_PATH: Final = b"/tether.Mux/Spare"
@@ -73,8 +73,6 @@ LABEL_HEADER: Final = b"tether-label"
 SESSION_HEADER: Final = b"tether-session"
 """Names the session a carrier serves, so a balancer can send all its carriers to one backend."""
 
-Headers = Sequence[tuple[bytes, bytes]]
-"""Headers a dialer adds to every request it sends."""
 SPARE_MIN_LIFE: Final = 1.0
 """Seconds a spare lives before a reset of it is replaced. A peer that resets one sooner refuses spares."""
 
@@ -82,30 +80,6 @@ SPARE_MIN_LIFE: Final = 1.0
 class RequestAttribute(TypedAttributeSet):
     headers: Headers = typed_attribute()
     """The headers of the request that opened a stream: its gRPC call's, or its WebSocket's upgrade."""
-
-
-def request(
-    path: bytes, scheme: bytes = b"http", authority: bytes = b"tether", extra: Headers = ()
-) -> list[tuple[bytes, bytes]]:
-    """The headers of a gRPC call to *path*, with *extra* after them."""
-    return [
-        (b":method", b"POST"),
-        (b":scheme", scheme),
-        (b":authority", authority),
-        (b":path", path),
-        (b"te", b"trailers"),
-        CONTENT_TYPE,
-        *extra,
-    ]
-
-
-def encode_label(label: str) -> bytes:
-    """A label as a header value: percent-encoded, with `/` kept so a label can name a gRPC method."""
-    return quote(label, safe="/").encode()
-
-
-def decode_label(value: bytes) -> str:
-    return unquote(value.decode("ascii", errors="replace"))
 
 
 class Side(enum.Enum):

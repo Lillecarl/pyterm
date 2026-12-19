@@ -24,18 +24,9 @@ import anyio
 import anyio.abc
 import msgspec
 
-from tether.session import (
-    RESERVED,
-    AnyChannel,
-    Channel,
-    KeyedChannel,
-    Kind,
-    LossyChannel,
-    Session,
-    SessionLost,
-    Update,
-)
+from tether.session import AnyChannel, Channel, KeyedChannel, LossyChannel, Session, SessionLost, Update
 from tether.signal import Signal
+from tether.wire import RESERVED, Kind
 
 TOPIC = RESERVED + "topic"
 """The pattern of a subscription's label."""

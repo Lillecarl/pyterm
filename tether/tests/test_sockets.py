@@ -10,9 +10,10 @@ import msgspec
 import pytest
 from anyio.streams.buffered import BufferedByteReceiveStream
 
-from tether.framing import FramingError, frame, read_message
+from tether.framing import read_message
 from tether.inproc import pipe
 from tether.sockets import BackDirectory, Greeting, Settings, Sockets, SocketsServer
+from tether.wire import FramingError, frame
 
 
 async def test_messages_come_back_whole_however_the_bytes_split() -> None:

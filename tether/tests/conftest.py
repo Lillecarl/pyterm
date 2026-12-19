@@ -24,9 +24,10 @@ from ssh_servers import SSHD, Connect, an_asyncssh_server, an_openssh_server
 from tether import calls, edge, quic, ssh, tunnel, websocket, webtransport
 from tether.carrier import Carrier
 from tether.inproc import Faults, pipe
-from tether.mux import Headers, Mux, Settings, Side
+from tether.mux import Mux, Settings, Side
 from tether.sockets import BackDirectory, Sockets, SocketsServer
 from tether.ssh import FarSide
+from tether.wire import Headers
 
 
 @dataclass(frozen=True, slots=True)

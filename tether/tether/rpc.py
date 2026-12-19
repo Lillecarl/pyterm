@@ -27,7 +27,8 @@ import anyio
 import anyio.abc
 import msgspec
 
-from tether.session import ENVELOPE, RESERVED, Channel, Session, SessionLost
+from tether.session import ENVELOPE, Channel, Session, SessionLost
+from tether.wire import RESERVED
 
 CALLS = RESERVED + "call"
 """The label of a call's channel."""

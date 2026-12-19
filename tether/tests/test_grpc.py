@@ -15,8 +15,9 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 from conftest import a_free_udp_port, an_nginx, quic_client
 
 from tether import calls
-from tether.framing import frame, read_message
+from tether.framing import read_message
 from tether.mux import Mux, MuxArrivals, Side
+from tether.wire import frame
 
 NO_PROXY = [("grpc.enable_http_proxy", 0)]
 

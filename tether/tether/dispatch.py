@@ -27,8 +27,9 @@ import anyio
 import anyio.abc
 import msgspec
 
-from tether.session import ENVELOPE, RESERVED, AnyChannel, Channel, Kind, Session, SessionLost
+from tether.session import ENVELOPE, AnyChannel, Channel, Session, SessionLost
 from tether.signal import Signal
+from tether.wire import RESERVED, Kind
 
 WORK = RESERVED + "work"
 """The pattern of a worker's channel's label."""

@@ -30,19 +30,10 @@ from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import HandshakeCompleted, QuicEvent
 
 from tether import mux, quic, tunnel
-from tether.mux import (
-    FINISHED,
-    LABEL_HEADER,
-    OPENED,
-    SPARE_MIN_LIFE,
-    SPARE_PATH,
-    Headers,
-    decode_label,
-    encode_label,
-    request,
-)
+from tether.mux import FINISHED, LABEL_HEADER, OPENED, SPARE_MIN_LIFE, SPARE_PATH
 from tether.quic import QuicLane
 from tether.signal import Signal
+from tether.wire import Headers, decode_label, encode_label, request
 
 
 @dataclass(frozen=True, slots=True)

@@ -35,8 +35,9 @@ from wsproto.events import (
 )
 from wsproto.utilities import LocalProtocolError, RemoteProtocolError
 
-from tether.mux import LINK_ERRORS, Headers, Mux, RequestAttribute, Settings, Side
+from tether.mux import LINK_ERRORS, Mux, RequestAttribute, Settings, Side
 from tether.tunnel import Messages, MessageServer
+from tether.wire import Headers
 
 PATH: Final = "/tether.Mux/Socket"
 SUBPROTOCOL: Final = "tether.mux"

@@ -27,9 +27,8 @@ from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import QuicEvent, StreamDataReceived
 
 from tether import quic
-from tether.framing import PREFIX, UNCOMPRESSED, frame
-from tether.mux import Headers
 from tether.quic import QuicLane
+from tether.wire import PREFIX, UNCOMPRESSED, Headers, frame
 
 PATH: Final = b"/tether.Mux/Transport"
 

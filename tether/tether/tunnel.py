@@ -25,8 +25,9 @@ import anyio.abc
 import anyio.lowlevel
 from anyio.streams.buffered import BufferedByteReceiveStream
 
-from tether.framing import FramingError, frame, read_message
-from tether.mux import LINK_ERRORS, Headers, Mux, Settings, Side
+from tether.framing import read_message
+from tether.mux import LINK_ERRORS, Mux, Settings, Side
+from tether.wire import FramingError, Headers, frame
 
 TUNNEL: Final = "tether.Mux/Tunnel"
 """The label, and so the gRPC method, of a tunnel call."""
