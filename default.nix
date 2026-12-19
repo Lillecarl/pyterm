@@ -746,6 +746,7 @@ rec {
         "zmqlab-ruff"
         "tether-unit"
         "tether-session"
+        "tether-fuzz"
         "tether-ruff"
       ];
     };
@@ -1012,6 +1013,7 @@ rec {
     # The messaging library. Not a gate yet: `checks.all` leaves both out.
     tether-unit = tether.checks.unit;
     tether-session = tether.checks.session;
+    tether-fuzz = tether.checks.fuzz;
     tether-ruff = tether.checks.ruff;
     # The Claude Code encourager with a model that answers from a list.
     pymux-ai-unit = pymux-ai.checks.unit;

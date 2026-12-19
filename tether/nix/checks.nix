@@ -36,6 +36,7 @@ let
   # the time, so they run apart from the rest. TETHER_TESTS replaces the
   # files of whichever part runs.
   sessionTests = "tests/test_session.py";
+  fuzzTests = "tests/test_fuzz.py";
 
   pytest =
     name: files:
@@ -64,9 +65,12 @@ let
     '';
 in
 {
-  unit = pytest "tether-unit" "tests --ignore ${sessionTests}";
+  unit = pytest "tether-unit" "tests --ignore ${sessionTests} --ignore ${fuzzTests}";
 
   session = pytest "tether-session" sessionTests;
+
+  # Every kind of channel, calls and handovers at random moments while carriers are cut.
+  fuzz = pytest "tether-fuzz" fuzzTests;
 
   ruff = suite {
     name = "tether-ruff";

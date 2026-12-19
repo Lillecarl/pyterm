@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import random
 from collections import Counter
 
 import anyio
 import anyio.abc
 import pytest
+from test_handover import a_succession, ordered
 from test_kinds import numbers, read_updates
 from test_rpc import leave_nothing_behind
 from test_session import Sessions, a_session_over, expected, numbered, read_all
 
 from tether.rpc import Calls
-from tether.session import Channel, KeyedChannel, LossyChannel, Session
+from tether.session import Channel, KeyedChannel, LossyChannel, Session, SessionLost, SessionServer
 
 FUZZED = ["mux-inproc", "mux-unix", "mux-tcp", "sockets-unix"]
 COUNT, KEYS, ROUNDS = 400, ["a", "b", "c"], 200
@@ -218,3 +220,125 @@ async def test_calls_both_ways_run_each_handler_at_most_once_across_cuts(carrier
             if stuck.cancelled_caught:
                 dump_sessions(sessions)
                 pytest.fail("left channels behind")
+
+
+class Streams:
+    """Numbered messages both ways on ordered channels, by key: what each side sent and received so far."""
+
+    def __init__(self) -> None:
+        self.sent: dict[tuple[str, str], int] = {}
+        self.got: dict[tuple[str, str], list[bytes]] = {}
+
+    async def run(self, side: str, channel: Channel) -> None:
+        """Send the rest of this side's messages, then `End`, while reading the peer's: resumable after a handover."""
+        where = (side, channel.key)
+        self.got.setdefault(where, [])
+        self.sent.setdefault(where, 0)
+
+        async def send() -> None:
+            while self.sent[where] < COUNT:
+                await channel.send(b"%d" % (self.sent[where],))
+                self.sent[where] += 1
+            await channel.aclose()
+
+        async def receive() -> None:
+            while True:
+                try:
+                    message = await channel.receive()
+                except anyio.EndOfStream:
+                    return
+                self.got[where].append(message)
+
+        with contextlib.suppress(SessionLost):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(send)
+                tasks.start_soon(receive)
+
+
+@pytest.mark.parametrize("seed", range(8))
+async def test_ordered_channels_from_both_sides_survive_handovers_and_cuts(seed: int) -> None:
+    """The listener's application follows each handover: it takes the channels it held by key, the rest through `accept`."""
+    chooser = random.Random(seed)
+    streams = Streams()
+    opened_near = 0
+    with anyio.fail_after(30):
+        async with a_succession() as (succession, dialer), anyio.create_task_group() as outer:
+
+            async def dialer_side() -> None:
+                nonlocal opened_near
+                async with anyio.create_task_group() as tasks:
+
+                    async def accept_all() -> None:
+                        with contextlib.suppress(SessionLost, anyio.EndOfStream):
+                            while True:
+                                tasks.start_soon(streams.run, "dialer", ordered(await dialer.accept()))
+
+                    tasks.start_soon(accept_all)
+                    for _ in range(4):
+                        await anyio.sleep(chooser.uniform(0, 0.02))
+                        opened_near += 1
+                        tasks.start_soon(streams.run, "dialer", await dialer.open("up"))
+                    await done.wait()
+                    tasks.cancel_scope.cancel()
+
+            held: set[str] = set()
+            """Keys of the channels the listener's application holds: it accepted or opened them."""
+            opened_far = 0
+
+            async def listener_generation(server: SessionServer, *, task_status: anyio.abc.TaskStatus) -> None:
+                nonlocal opened_far
+                session = server.sessions.get(dialer.ident)
+                if session is None or not session.accepted:
+                    session = await server.accept()
+                with contextlib.suppress(SessionLost, anyio.EndOfStream):
+                    async with anyio.create_task_group() as tasks:
+                        task_status.started()
+                        for key in held:
+                            if key in session.channels:
+                                tasks.start_soon(streams.run, "listener", ordered(session.channels[key]))
+
+                        async def accept_all() -> None:
+                            with contextlib.suppress(SessionLost, anyio.EndOfStream):
+                                while True:
+                                    channel = ordered(await session.accept())
+                                    held.add(channel.key)
+                                    tasks.start_soon(streams.run, "listener", channel)
+
+                        tasks.start_soon(accept_all)
+                        while opened_far < 4:
+                            await anyio.sleep(chooser.uniform(0, 0.03))
+                            channel = await session.open("down")
+                            held.add(channel.key)
+                            opened_far += 1
+                            tasks.start_soon(streams.run, "listener", channel)
+                        await anyio.sleep_forever()
+
+            done = anyio.Event()
+            outer.start_soon(dialer_side)
+            generation = anyio.CancelScope()
+
+            async def follow(server: SessionServer, *, task_status: anyio.abc.TaskStatus) -> None:
+                with generation:
+                    await listener_generation(server, task_status=task_status)
+
+            await outer.start(follow, succession.server)
+            handovers = 0
+            for turn in range(10):
+                await anyio.sleep(chooser.uniform(0.002, 0.02))
+                if chooser.random() < 0.5 and turn < 9:
+                    succession.links[-1].cut()
+                else:
+                    handovers += 1
+                    server = await succession.hand_over()
+                    generation.cancel()
+                    generation = anyio.CancelScope()
+                    await outer.start(follow, server)
+            while len(streams.got) < 16 or not all(len(got) == COUNT for got in streams.got.values()):
+                await anyio.sleep(0.01)
+            done.set()
+            generation.cancel()
+        assert handovers > 0
+        mine = {key for side, key in streams.got if side == "dialer"}
+        assert mine == {key for side, key in streams.got if side == "listener"}
+        for where, got in streams.got.items():
+            assert got == expected(COUNT), where

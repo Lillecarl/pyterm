@@ -398,6 +398,7 @@ run needs the ptterm that this collection assembled:
     nix build --file . checks.fairclock-ruff # its style
     nix build --file . checks.tether-unit # lanes, kinds, calls, topics, dispatch and push over every carrier, and the handover (TETHER_TESTS narrows it)
     nix build --file . checks.tether-session # sessions over every carrier (TETHER_TESTS narrows it)
+    nix build --file . checks.tether-fuzz # channels, calls and handovers at random moments while carriers are cut
     nix build --file . checks.tether-ruff # its style
     nix build --file . checks.zmqlab-unit # the ZeroMQ lab's findings
     nix build --file . checks.zmqlab-ruff # its style
