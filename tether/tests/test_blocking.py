@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import socket
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import anyio
 import anyio.abc
 import pytest
 
-from tether import blocking, mux
+from tether import blocking, mux, timing
 from tether.blocking import BlockingChannel, Lost
 from tether.carrier import Carrier
 from tether.mux import Mux, Side
@@ -64,7 +65,9 @@ CLIENTS: dict[str, Client] = {"blocking": _blocking_client, "async": _async_clie
 
 
 @asynccontextmanager
-async def a_server(settings: Settings | None = None) -> AsyncIterator[tuple[SessionServer, Callable[[], socket.socket]]]:
+async def a_server(
+    settings: Settings | None = None,
+) -> AsyncIterator[tuple[SessionServer, Callable[[], socket.socket]]]:
     """A server, and a way to get a socket connected to it: each serves one carrier."""
     async with SessionServer.running(settings) as server, anyio.create_task_group() as tasks:
 
@@ -202,6 +205,23 @@ def test_a_silent_peer_is_lost_after_the_hello_timeout() -> None:
         assert time.monotonic() - began < 2
 
 
+def test_the_timeouts_count_as_tether_timing_says(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A suite replaces `timing.Patience` to count fairly; this one never runs out, so the silent peer is waited for
+    # past its 0.2 s hello until `within`, counted by the same patience, which this one ends at once.
+    class Endless(timing.Patience):
+        def left(self, since: timing.Mark, seconds: float) -> float:
+            return 0.0 if seconds == 0.5 else math.inf
+
+    monkeypatch.setattr(timing, "Patience", Endless)
+    near, far = socket.socketpair()
+    with (
+        far,
+        pytest.raises(TimeoutError),
+        BlockingChannel.dialing(near, "c", blocking.Settings(hello_timeout=0.2)) as c,
+    ):
+        c.receive(0.5)
+
+
 def test_a_peer_that_speaks_something_else_is_lost() -> None:
     # h2 reads these bytes as the head of a 4.7 MB frame and waits for its body, as the async dialer's does:
     # what ends the dial is the peer's close.
@@ -222,7 +242,7 @@ async def test_a_deadline_ends_a_wait_and_leaves_the_channel() -> None:
                 with BlockingChannel.dialing(sock, "c") as channel:
                     channel.send(b"ask")
                     with pytest.raises(TimeoutError):
-                        channel.receive(time.monotonic() + 0.1)
+                        channel.receive(0.1)
                     return channel.receive()
 
             async with anyio.create_task_group() as tasks:

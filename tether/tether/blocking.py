@@ -12,6 +12,7 @@ session runs. So the first answer comes after one round trip.
 
 from __future__ import annotations
 
+import math
 import os
 import socket
 import time
@@ -28,6 +29,7 @@ import h2.exceptions
 import h2.settings
 import msgspec
 
+from tether import timing
 from tether.wire import (
     CONTROL,
     PREFIX,
@@ -85,9 +87,7 @@ class BlockingChannel:
         self.settings = settings
         self.ident = os.urandom(16).hex()
         self._sock = sock
-        self._h2 = h2.connection.H2Connection(
-            h2.config.H2Configuration(client_side=True, header_encoding=None)
-        )
+        self._h2 = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True, header_encoding=None))
         self._control = 0
         self._lane = 0
         self._control_in = bytearray()
@@ -106,10 +106,10 @@ class BlockingChannel:
         """`Bye` went out: the listener's end of the run is now the goodbye, not a failure."""
         self._goodbye = False
         """The listener ended the control lane or the connection: after `Bye`, the proof it arrived."""
-        started = time.monotonic()
-        self._hello_by = started + settings.hello_timeout
-        self._heard = started
-        self._wrote_control = started
+        self._patience = timing.Patience(sock)
+        self._dialed = self._patience.mark()
+        self._heard = self._dialed
+        self._wrote_control = time.monotonic()
 
     @classmethod
     @contextmanager
@@ -132,17 +132,18 @@ class BlockingChannel:
         self._write(self._lane, frame(encode(Data(self._sent, payload))))
         self._sent += 1
 
-    def receive(self, deadline: float | None = None) -> bytes:
+    def receive(self, within: float | None = None) -> bytes:
         """The next message. `EOFError` once the peer's `End` arrived.
 
-        `TimeoutError` when `time.monotonic()` passes *deadline* first, and `Lost` when the carrier fails.
+        `TimeoutError` once *within* seconds from the dialing are over first, counted as the hello
+        and silence timeouts are (`tether.timing`), and `Lost` when the carrier fails.
         """
         while not self._received:
             if self._ended:
                 raise EOFError
             self._check()
             self._ack()
-            self._pump(deadline)
+            self._pump(None if within is None else (self._dialed, within))
         message = self._received.popleft()
         if isinstance(message, End):
             self._ended = True
@@ -206,24 +207,27 @@ class BlockingChannel:
             self._write_control(Ack(KEY, self.wanted))
             self._acked = self.wanted
 
-    def _pump(self, deadline: float | None) -> None:
-        """Read once from the carrier, or send `Ping` when a heartbeat passed. `TimeoutError` past *deadline*."""
-        now = time.monotonic()
-        if deadline is not None and now >= deadline:
+    def _pump(self, until: tuple[timing.Mark, float] | None) -> None:
+        """Read once from the carrier, or send `Ping` when a heartbeat passed.
+
+        `TimeoutError` once *until*, a `mark` and seconds from it, is over.
+        """
+        patience = self._patience
+        if until is not None and (until_left := patience.left(*until)) <= 0:
             raise TimeoutError
-        if now - self._heard >= self._silence:
+        if (silence_left := patience.left(self._heard, self._silence)) <= 0:
             self._fail("no word from the peer for %g seconds" % (self._silence,))
-        if not self._answered and now >= self._hello_by:
+        hello_left = math.inf if self._answered else patience.left(self._dialed, self.settings.hello_timeout)
+        if hello_left <= 0:
             self._fail("the peer never answered in %g seconds" % (self.settings.hello_timeout,))
+        now = time.monotonic()
         if now - self._wrote_control >= self.settings.heartbeat:
             self._write_control(Ping())
-        waits = [self._heard + self._silence, self._wrote_control + self.settings.heartbeat]
-        if deadline is not None:
-            waits.append(deadline)
-        if not self._answered:
-            waits.append(self._hello_by)
+        waits = [silence_left, hello_left, self._wrote_control + self.settings.heartbeat - now]
+        if until is not None:
+            waits.append(until_left)
         try:
-            self._sock.settimeout(max(min(waits) - now, 0.0))
+            self._sock.settimeout(max(min(waits), 0.0))
             data = self._sock.recv(1 << 16)
         except TimeoutError:
             return
@@ -231,7 +235,7 @@ class BlockingChannel:
             self._fail("the carrier failed: %s" % (error,))
         if not data:
             self._fail("the peer closed the carrier")
-        self._heard = time.monotonic()
+        self._heard = patience.mark()
         try:
             for event in self._h2.receive_data(data):
                 self._dispatch(event)
@@ -249,8 +253,9 @@ class BlockingChannel:
                 elif stream == self._lane:
                     self._lane_in += data
                     self._read_lane()
-            case h2.events.ResponseReceived(stream_id=stream, headers=headers) | h2.events.TrailersReceived(
-                stream_id=stream, headers=headers
+            case (
+                h2.events.ResponseReceived(stream_id=stream, headers=headers)
+                | h2.events.TrailersReceived(stream_id=stream, headers=headers)
             ):
                 self._status(stream, dict(headers or []))
             case h2.events.StreamEnded(stream_id=stream) | h2.events.StreamReset(stream_id=stream):
@@ -314,8 +319,8 @@ class BlockingChannel:
             else:
                 self._write_control(Bye())
             self._closing = True
-            deadline = time.monotonic() + self.settings.bye_timeout
+            until = (self._patience.mark(), self.settings.bye_timeout)
             while not self._goodbye:
-                self._pump(deadline)
-        except (Lost, TimeoutError):
+                self._pump(until)
+        except Lost, TimeoutError:
             pass
