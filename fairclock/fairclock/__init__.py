@@ -157,14 +157,17 @@ class Clock:
     """
     How long the watched threads waited for a CPU since `start()`: the
     threads of this process, of `pids`, and of every process under
-    either.
+    either -- or, with `tree=False`, of this process and `pids` alone.
 
     A thread that began after `start()` counts from nothing. A thread
     that ended keeps what it last said.
     """
 
-    def __init__(self, pids: Iterable[int] = ()) -> None:
+    def __init__(self, pids: Iterable[int] = (), tree: bool = True) -> None:
         self._roots = [os.getpid(), *pids]
+        #: False watches the roots alone: a server's panes are under it,
+        #: and their wait is not the server's. Lillecarl/pyterm#1147.
+        self._tree = tree
         self._first: dict[tuple[int, int], float] = {}
         self._last: dict[tuple[int, int], float] = {}
         self.began = time.monotonic()
@@ -176,12 +179,15 @@ class Clock:
         self._read_at = time.monotonic()
         if not PROC.is_dir():
             return {}
-        return {(pid, tid): waited for pid in _under(self._roots) for tid, waited in run_delays(pid).items()}
+        return {(pid, tid): waited for pid in self._watched() for tid, waited in run_delays(pid).items()}
 
     def _read_times(self) -> dict[tuple[int, int], tuple[float, float]]:
         if not PROC.is_dir():
             return {}
-        return {(pid, tid): times for pid in _under(self._roots) for tid, times in task_times(pid).items()}
+        return {(pid, tid): times for pid in self._watched() for tid, times in task_times(pid).items()}
+
+    def _watched(self) -> Iterable[int]:
+        return _under(self._roots) if self._tree else self._roots
 
     def start(self) -> Clock:
         "Take the first reading. The time counts from the clock's making, which a late start does not move."
@@ -216,7 +222,7 @@ class Clock:
         "What every watched thread waited for block I/O since `start()`, together. Not forgiven."
         return self._times_since(1)
 
-    def stalled(self) -> float:
+    def stalled(self, read: bool = True) -> float:
         """
         How long the watched processes waited for a CPU since `start()`:
         the most of each process's threads, summed over the processes.
@@ -227,8 +233,13 @@ class Clock:
         alone left a loaded upgrade 10 s short of the 16 s it waited
         (Lillecarl/pyterm#1000). **The most per process**, because its
         threads run side by side: two waiting at once lose the time once.
+
+        `read=False` answers from the last reading, for a caller that marks
+        a moment many times a second: `sample` keeps it at most `SAMPLE`
+        old.
         """
-        self._last.update(self._read())
+        if read:
+            self._last.update(self._read())
         most: dict[int, float] = {}
         for (pid, tid), waited in self._last.items():
             most[pid] = max(most.get(pid, 0.0), waited - self._first.get((pid, tid), 0.0))
