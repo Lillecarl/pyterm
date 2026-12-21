@@ -8,3 +8,16 @@ command = ["ruff", "server"]
 suffixes = [".py"]
 actions = ["source.fixAll.ruff", "source.organizeImports.ruff"]
 format = true
+
+# Missing imports, from pyrefly's quickfix at each unresolved name. A name
+# with several candidate modules gets no import. Priority 1 runs it before
+# ruff, so organizeImports sorts what it inserts. pyedit opens only the
+# staged files; lazy-blocking makes pyrefly index the rest first, so
+# names from other files (`from pymux.enums import ...`) resolve.
+# Needs pyedit with staged-only sync, or each run opens all 1700 files.
+[lsp.pyrefly]
+priority = 1
+command = ["pyrefly", "lsp", "--indexing-mode", "lazy-blocking"]
+suffixes = [".py"]
+actions = ["quickfix"]
+only_titles = ["Insert import"]
