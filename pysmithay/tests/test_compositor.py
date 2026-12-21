@@ -8,6 +8,7 @@ show up and draw something.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import select
 import subprocess
@@ -37,7 +38,10 @@ def pump(compositor, until, timeout=10.0):
         events = compositor.dispatch()
         seen.extend(events)
         for toplevel in {event[1] for event in commits(events)}:
-            compositor.frame_done(toplevel, int(time.monotonic() * 1000) & 0xFFFFFFFF)
+            # A window that drew and closed in one batch is gone: KeyError,
+            # as pymux hears it for any closed window.
+            with contextlib.suppress(KeyError):
+                compositor.frame_done(toplevel, int(time.monotonic() * 1000) & 0xFFFFFFFF)
     return seen
 
 
