@@ -352,6 +352,13 @@ in
       # from the declaration. It throws instead.
       artifacts = pyproject.tool.hatch.build.targets.wheel.artifacts or [ ];
 
+      # A file the wheel puts somewhere of its own, a `.pth` at the root
+      # of site-packages: hatchling's `force-include` maps source to
+      # target, and the source has to be in the tree it builds from.
+      forced = map (name: root + "/${name}") (
+        builtins.attrNames (pyproject.tool.hatch.build.targets.wheel.force-include or { })
+      );
+
       wholeDirectory =
         pattern:
         let
@@ -371,6 +378,7 @@ in
         fileset = lib.fileset.unions (
           map (directory: modules (root + "/${directory}")) directories
           ++ map wholeDirectory artifacts
+          ++ forced
           ++ [ (root + "/pyproject.toml") ]
           ++ optionalFile (pyproject.project.readme or null)
           ++ optionalFile "LICENSE"
