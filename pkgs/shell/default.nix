@@ -15,6 +15,8 @@
   jujutsu,
   git,
   ruff,
+  # A language server for pyedit's `[lsp]` pass: missing imports.
+  pyrefly,
   black,
   ncurses,
   # The reader that `ptyhost/tests/test_asciicast.py` judges an export
@@ -53,6 +55,7 @@ mkShell {
     jujutsu
     git
     ruff
+    pyrefly
     # tic and infocmp, for the terminfo entry of a pane.
     ncurses
     asciinema
