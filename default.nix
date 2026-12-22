@@ -452,9 +452,24 @@ let
           withThem = set.overrideScope (
             _: _: lib.listToAttrs (map (plugin: lib.nameValuePair plugin.pname plugin) plugins)
           );
-          venv = withThem.mkVirtualEnv "pymux-env" (
-            { pymux = [ "catppuccin" "wayland" ]; } // lib.genAttrs (map (plugin: plugin.pname) plugins) (_: [ ])
-          );
+          # Every module's rewrite for deferimport, written here where the
+          # modules stay, so no start of pymux parses one on its loop.
+          # `pymux.entry_points` installs the finder that says which, and
+          # reads the cache back from this `share`. On 3.15 it is empty.
+          venv =
+            (withThem.mkVirtualEnv "pymux-env" (
+              { pymux = [ "catppuccin" "wayland" ]; } // lib.genAttrs (map (plugin: plugin.pname) plugins) (_: [ ])
+            )).overrideAttrs
+              (old: {
+                postFixup = (old.postFixup or "") + ''
+                  DEFERIMPORT_CACHE="$TMPDIR/deferimport" $out/bin/python -c '
+                  import os, sys
+                  import pymux.entry_points
+                  from deferimport.prebuild import prebuild
+                  print("deferimport: prebuilt", prebuild(sys.argv[1], workers=int(os.environ["NIX_BUILD_CORES"]) or None), "modules")
+                  ' "$out/share/deferimport"
+                '';
+              });
         in
         # **Only pymux's own commands, and not the virtualenv's whole
         # `bin`.** That holds a command of every dependency -- python,
