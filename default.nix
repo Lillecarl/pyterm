@@ -1236,6 +1236,12 @@ rec {
     pyterm-home-manager = pkgs.callPackage ./nix/home-manager-check.nix {
       inherit pymux;
     };
+    # `pymux renice` in a vivarium guest, where sudo lowers a niceness.
+    # Named for pymux, and here because nixidae is this collection's input.
+    pymux-renice = pkgs.callPackage ./nix/renice-check.nix {
+      inherit pymux;
+      vivarium = (import "${inputs.nixidae}/vivarium" { inherit pkgs; }).lib;
+    };
   };
 
   # What prompt-toolkit's own CI runs, and a stricter typing pass

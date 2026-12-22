@@ -34,6 +34,12 @@
       url = "github:Lillecarl/aid";
       flake = false;
     };
+    # vivarium, for the one check that needs root in a guest:
+    # `checks.pymux-renice`. Fetched only when that check is evaluated.
+    nixidae = {
+      url = "github:nixidae/nixidae";
+      flake = false;
+    };
   };
 
   outputs =

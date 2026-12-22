@@ -406,6 +406,7 @@ run needs the ptterm that this collection assembled:
     nix build --file . checks.pymux-ai-ruff # its style
     nix build --file . checks.aimock-fixtures # the mock model API answers every wire format
     nix build --file . checks.pyterm-home-manager # the module, judged by pymux
+    nix build --file . checks.pymux-renice # `pymux renice` in a vivarium guest, with sudo
     nix build --file . checks.pyterm-sources-in-step # each source's copies of nix/shared
     nix build --file . checks.pyterm-one-suite-nix # prompt-toolkit's copy of suite.nix
     nix build --file . checks.pyterm-readme-names # this file names every check and attribute
