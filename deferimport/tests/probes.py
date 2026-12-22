@@ -327,6 +327,7 @@ def run(
     *,
     policy: str = POLICY,
     cache: Path | None = None,
+    prebuilt: Path | None = None,
     fixtures: Path = FIXTURES,
     env: dict[str, str] | None = None,
 ) -> object:
@@ -334,7 +335,8 @@ def run(
     install = (
         ""
         if mechanism == "eager"
-        else "import deferimport\ndeferimport.install(%r, mechanism=%r)\n" % (policy, mechanism)
+        else "import deferimport\ndeferimport.install(%r, mechanism=%r, prebuilt=%r)\n"
+        % (policy, mechanism, None if prebuilt is None else str(prebuilt))
     )
     code = install + _PREAMBLE + textwrap.dedent(code) + "\nimport json\nprint('\\nRESULT ' + json.dumps(result))\n"
     environment = dict(os.environ)

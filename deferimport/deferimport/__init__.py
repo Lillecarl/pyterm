@@ -56,14 +56,17 @@ def install(
     *,
     mechanism: Mechanism | None = None,
     cache: os.PathLike | str | None = None,
+    prebuilt: os.PathLike | str | None = None,
 ) -> hook.Finder | None:
     """
     Rewrite every module loaded from now on, as `policy` says.
 
     `mechanism` picks one by hand, for a test: "proxies" runs on 3.15
     too. `cache` is where the rewritten bytecode goes; by default
-    `DEFERIMPORT_CACHE`, or the user's cache directory. Installing twice
-    gives back the first finder. Returns None when `DEFERIMPORT=eager`.
+    `DEFERIMPORT_CACHE`, or the user's cache directory. `prebuilt` is a
+    cache `prebuild` wrote when the program was installed: read first,
+    never written, and missing is no error. Installing twice gives back
+    the first finder. Returns None when `DEFERIMPORT=eager`.
     """
     if os.environ.get("DEFERIMPORT") == "eager":
         return None
@@ -80,4 +83,9 @@ def install(
     if mechanism == "proxies":
         forwardref.patch()
         atexit.register(proxy.bind_loaded)
-    return hook.install(transform, policy, hook.cache_directory() if cache is None else Path(cache))
+    return hook.install(
+        transform,
+        policy,
+        hook.cache_directory() if cache is None else Path(cache),
+        None if prebuilt is None else Path(prebuilt),
+    )

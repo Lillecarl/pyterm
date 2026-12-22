@@ -39,6 +39,25 @@ def test_the_second_start_reads_the_rewrite_from_the_cache(tmp_path):
     assert second["lazy"] == first["lazy"]
 
 
+def test_a_prebuilt_cache_is_read_and_the_users_is_not_written(tmp_path):
+    prebuilt = tmp_path / "prebuilt"
+    written = run(
+        "proxies",
+        "from deferimport.prebuild import prebuild\nresult = prebuild(%r, paths=[%r], workers=1)"
+        % (str(prebuilt), str(FIXTURES)),
+        cache=tmp_path / "while-prebuilding",
+    )
+    assert written >= 1
+
+    ran, stats = run("proxies", COUNT, cache=tmp_path / "user", prebuilt=prebuilt)
+
+    assert not ran
+    assert stats["cached"] == stats["modules"] >= 1
+    # The probe reads its answer back with `json`, which no fixture holds.
+    user = tmp_path / "user"
+    assert not [one.name for one in user.iterdir() if one.name.startswith("app.")] if user.exists() else True
+
+
 def test_a_cache_that_cannot_be_written_costs_nothing_but_the_parse(tmp_path):
     blocked = tmp_path / "file"
     blocked.write_text("")
