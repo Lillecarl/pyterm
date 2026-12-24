@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from functools import cache
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, NamedTuple, override
 
 from prompt_toolkit.application.current import get_app
 from prompt_toolkit.buffer import Buffer
@@ -65,7 +65,17 @@ if TYPE_CHECKING:
 
     from .terminal import Terminal
 
-__all__ = ["CopyView", "copy_mode_key_bindings"]
+__all__ = ["CopyPlace", "CopyView", "copy_mode_key_bindings"]
+
+
+class CopyPlace(NamedTuple):
+    "Where a copy view stands: what puts it back (`CopyView.go_to`)."
+
+    caret: int
+    #: Where the selection starts, or None without one.
+    start: int | None
+    #: The selection's `SelectionType` value, or None without one.
+    kind: str | None
 
 
 class CopyView:
@@ -494,13 +504,13 @@ class CopyView:
         buffer.cursor_position = new_position
 
     @property
-    def place(self) -> tuple[int, int | None, str | None]:
-        "The caret, where the selection starts and its `SelectionType` value: what puts the view back (`go_to`)."
+    def place(self) -> CopyPlace:
+        "Where the view stands."
         buffer = self.buffer
         selection = buffer.selection_state
         if selection is None:
-            return buffer.cursor_position, None, None
-        return buffer.cursor_position, selection.original_cursor_position, selection.type.value
+            return CopyPlace(buffer.cursor_position, None, None)
+        return CopyPlace(buffer.cursor_position, selection.original_cursor_position, selection.type.value)
 
     def go_to(self, caret: int, start: int | None, kind: str | None) -> None:
         """

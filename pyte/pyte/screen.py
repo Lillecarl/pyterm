@@ -285,6 +285,20 @@ class RegionCounts(NamedTuple):
     after: tuple[int, ...]
 
 
+class LoggedScroll(NamedTuple):
+    "Whole lines a scroll moved, as `Screen.scrolls` logs them for a reader."
+
+    #: The region, in buffer rows.
+    top: int
+    bottom: int
+    #: How far it moved, up positive.
+    distance: int
+    #: The counts of its rows, or None when a reader found the move itself.
+    counts: RegionCounts | None
+    #: Which scroll this is, so a reader sees one it missed.
+    seq: int
+
+
 def _draw_on_row(row: Row, x: int, chars: str, index: int, edge: int, cells: dict[str, Cell]) -> tuple[int, int, bool]:
     """
     Draw `chars` from `index` into `row` from column `x`, for as long as
@@ -508,7 +522,7 @@ class Screen:
         # scrolls inside left and right margins are not whole lines
         # and say nothing: their rows were touched, so they rebuild as
         # before. Lillecarl/pyterm#518.
-        self.scrolls: list[tuple[int, int, int, RegionCounts, int]] = []
+        self.scrolls: list[LoggedScroll] = []
         self.scroll_seq = 0
 
         # The cells one draw asks for, by what they are made of. A
@@ -3198,7 +3212,7 @@ class Screen:
             after = tuple(self.written_at.get(row, everything_at) for row in region)
             self.scroll_seq += 1
             self.scrolls.append(
-                (
+                LoggedScroll(
                     top + line_offset,
                     bottom + line_offset,
                     steps if amount > 0 else -steps,

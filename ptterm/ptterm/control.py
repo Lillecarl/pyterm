@@ -49,7 +49,7 @@ from pyte.mouse import (
     reports_pixels,
 )
 from pyte.placeholders import PLACEHOLDER
-from pyte.screen import RegionCounts, Screen
+from pyte.screen import LoggedScroll, RegionCounts, Screen
 from pyte.streams import GroundTimer, Stream
 
 from .program import Program
@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from pyte.images import GraphicsImage
     from pyte.osc import ProgramPalette
 
+    from .copy_mode import CopyPlace
     from .terminal import Terminal
 
 __all__ = ["Follower", "Mirror", "TerminalControl", "cursor_offset"]
@@ -105,11 +106,11 @@ class Mirror(Protocol):
 
     def mouse(self, mouse: MouseInput) -> None: ...
 
-    def copy_mode(self, at: tuple[int, int | None, str | None] | None = None) -> None:
+    def copy_mode(self, at: CopyPlace | None = None) -> None:
         "Open copy mode on the server that holds the history, for this person, at a `CopyView.place`."
 
     @property
-    def copying(self) -> tuple[int, int | None, str | None] | None:
+    def copying(self) -> CopyPlace | None:
         "Where copy mode on that server stands (`CopyView.place`), while it is open."
 
 
@@ -439,7 +440,7 @@ class TerminalControl(UIControl):
         # The scrolls this control hands a window, with a sequence of its
         # own: the screen's logged scrolls, and the shifts a repaint made
         # that it found by the images of the rows. Lillecarl/pyterm#572.
-        self._report: list[tuple[int, int, int, object, int]] = []
+        self._report: list[LoggedScroll] = []
         self._report_seq = 0
         # The screen's write count the last scan for a shift read.
         self._scanned_at = -1
@@ -713,13 +714,13 @@ class TerminalControl(UIControl):
         elif mark is None:
             self._scroll_mark = logged_seq
         else:
-            new = [s for s in logged if s[4] > mark]
-            if new and new[0][4] == mark + 1:
-                for top, bottom, distance, counts, _seq in new:
-                    rotate(top, bottom, distance, counts)
+            new = [s for s in logged if s.seq > mark]
+            if new and new[0].seq == mark + 1:
+                for scroll in new:
+                    rotate(scroll.top, scroll.bottom, scroll.distance, scroll.counts)
                     self._report_seq += 1
-                    report.append((top, bottom, distance, counts, self._report_seq))
-                self._scroll_mark = new[-1][4]
+                    report.append(scroll._replace(seq=self._report_seq))
+                self._scroll_mark = new[-1].seq
             elif logged_seq != mark:
                 drawn.clear()
                 self._scroll_mark = logged_seq
@@ -1013,7 +1014,7 @@ class TerminalControl(UIControl):
         top = min(moved) + min(0, distance)
         bottom = max(moved) + max(0, distance)
         self._report_seq += 1
-        self._report.append((top, bottom, distance, None, self._report_seq))
+        self._report.append(LoggedScroll(top, bottom, distance, None, self._report_seq))
         return images
 
     def _held_picture(

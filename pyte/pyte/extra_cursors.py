@@ -50,6 +50,14 @@ class ExtraShape(IntEnum):
     MAIN = 29
 
 
+class CursorAt(NamedTuple):
+    "An extra cursor: where it stands, and its shape."
+
+    row: int
+    column: int
+    shape: ExtraShape
+
+
 class ExtraCommand(IntEnum):
     "The first parameters that name no shape."
 
@@ -206,9 +214,9 @@ class ExtraCursors:
     def rows(self) -> set[int]:
         return {row for row, _column in self.cells}
 
-    def listed(self) -> list[tuple[int, int, ExtraShape]]:
-        "Every cursor as a row, a column and a shape, top to bottom."
-        return [(row, column, shape) for (row, column), shape in sorted(self.cells.items())]
+    def listed(self) -> list[CursorAt]:
+        "Every cursor, top to bottom."
+        return [CursorAt(row, column, shape) for (row, column), shape in sorted(self.cells.items())]
 
     def set_color(self, which: ExtraCommand, numbers: Sequence[int]) -> None:
         color = CursorColor.read(numbers)
