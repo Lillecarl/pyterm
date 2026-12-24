@@ -1257,6 +1257,11 @@ rec {
       inherit pymux;
       vivarium = (import "${inputs.nixidae}/vivarium" { inherit pkgs; }).lib;
     };
+    # pymux's polkit agent against the real polkitd, in a vivarium guest.
+    pymux-polkit = pkgs.callPackage ./nix/polkit-check.nix {
+      inherit pymux;
+      vivarium = (import "${inputs.nixidae}/vivarium" { inherit pkgs; }).lib;
+    };
   };
 
   # What prompt-toolkit's own CI runs, and a stricter typing pass
