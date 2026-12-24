@@ -445,6 +445,7 @@ class Screen:
         "may_resize": Keep.REBUILT,
         "surroundings_func": Keep.REBUILT,
         "clipboard_func": Keep.REBUILT,
+        "rename_func": Keep.REBUILT,
         "dnd_func": Keep.REBUILT,
         "file_transfer_func": Keep.REBUILT,
         "version": Keep.REBUILT,
@@ -549,6 +550,11 @@ class Screen:
         #: EPERM, and DECRQM does not know the paste events mode.
         #: Lillecarl/pyterm#895.
         self.clipboard_func: Callable[[ClipboardRequest], None] | None = None
+        #: Whoever names windows: told the name of each ``ESC k <name> ST``,
+        #: screen's and tmux's way to name a window. None reads the
+        #: sequence as xterm does, which has none: the name draws as text.
+        #: Lillecarl/pyterm#1045.
+        self.rename_func: Callable[[str], None] | None = None
         #: A write that is still arriving. A reset leaves it, as kitty does.
         self.kitty_clipboard = KittyClipboard()
         #: Whoever serves kitty's drag and drop (OSC 72): told each

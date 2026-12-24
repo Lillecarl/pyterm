@@ -595,15 +595,20 @@ class Stream:
                     # string sequences below.
                     escape_dispatch[char]()
                     continue  # Don't go to CSI.
-                elif char in "_PX^":
+                elif char in "_PX^" or (char == "k" and getattr(screen, "rename_func", None) is not None):
                     # APC ("_"), DCS ("P"), SOS ("X") and PM ("^") are
                     # string sequences: an opaque payload terminated by
                     # ST ("ESC \" or the 8-bit C1 ST), aborted by CAN or
                     # SUB. The kitty graphics protocol and sixel images
                     # travel in these. (Versionadded:: 0.8.3)
+                    #
+                    # "ESC k" names a window, in screen and tmux. Only a
+                    # screen with someone to tell reads it: xterm has no
+                    # such sequence. Lillecarl/pyterm#1045.
                     dispatch = {
                         "_": apc_dispatch,
                         "P": dcs_dispatch,
+                        "k": getattr(screen, "rename_func", None),
                     }.get(char)
 
                     data = ""
